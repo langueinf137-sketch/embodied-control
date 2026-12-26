@@ -1,0 +1,4 @@
+# Hard CUDA <= 12.8 lock for Driver 570.181+ parity (torch 2.6.0 PyPI wheel = cu124)
+torch==2.6.0
+torchvision==0.21.0
+torchcodec==0.3.0

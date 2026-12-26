@@ -1,0 +1,154 @@
+# Embodied AI Cloud Environment & Interface Contract (Public SSOT)
+# Governs cloud GPU compute tiers, CUDA parity, LeRobot v3.0 data interface (HC-5),
+# cloud security/isolation (HC-1/HC-2), and commercial license firewalls (HC-6).
+
+schema_version: "2.0.0"
+
+compute_routing:
+  primary_compute_backend: "google_colab_ultra_20x"
+  cloud_batch_backend: "gcp_cloud_batch"
+  control_plane_backend: "gcp_cloud_run_mcp"
+  ms3_vulkan_colab_status: "PASS_NATIVE_HARDWARE_VULKAN"
+  routing_policy:
+    wave0_cpu_ci: "github_actions_ubuntu_latest"
+    default_cloud_tier: "L4_22GB"
+    heavy_vla_cloud_tier: "A100_H100_80GB"
+    lightweight_cdn_verify_tier: "T4_15GB"
+
+cuda_and_container_contract:
+  base_images_default:
+    ubuntu_2204: "ubuntu:22.04"
+    ubuntu_2404: "ubuntu:24.04"
+  pip_index_default: "https://pypi.org/simple/"
+  hf_endpoint_default: "https://huggingface.co"
+  max_cuda_version: "12.8"
+  pytorch_pin: "torch==2.6.0+cu124"
+  forbidden_pytorch_cuda_wheels: ["cu129", "cu130", "cu13"]
+  conditional_exemptions:
+    - component: "warp-lang==1.17.0 (in emb-sim-mjlab:cu124 ONLY; PyTorch remains locked to torch==2.6.0+cu124)"
+      bundled_cuda_toolkit: "12.9"
+      driver_cuda_ceiling: "12.8"
+      reason: >
+        warp-lang <=1.10.1 fails mujoco-warp==3.11.0 import; mjlab==1.6.0 requires warp-lang>=1.14.0;
+        warp-lang 1.11.0..1.17.0 operate under NVIDIA CUDA 12.x Minor Version Compatibility on R570 drivers,
+        whereas warp-lang >=1.18.0 bundles CUDA 13.4 (>=R580).
+      guardrails:
+        - "PyTorch wheels remain strictly cu124 (torch==2.6.0+cu124); CUDA 13 wheels remain forbidden."
+        - "Must pass stacks/stack_b/test_warp_cu128_regression.py (256-env rollout, zero PTX/NaN errors)."
+  graphics_default_env:
+    NVIDIA_DRIVER_CAPABILITIES: "all"
+    MUJOCO_GL: "egl"
+    PYOPENGL_PLATFORM: "egl"
+  container_mount_paths:
+    hot_root: "/scratch/embodied"
+    hf_cache: "/scratch/embodied/hf_cache"
+    datasets: "/scratch/embodied/datasets"
+    runs: "/scratch/embodied/runs"
+    repos: "/scratch/embodied/repos"
+    stacks: "/scratch/embodied/stacks"
+    research_nc_only: "/scratch/embodied/research_nc_only"
+  serial_build_hc4:
+    umask: "0022"
+    forbid_cross_layer_chmod_venv: true
+    prune_after_each_build: true
+
+data_and_interface_contract:
+  dataset_format: "LeRobotDataset v3.0"
+  normalization:
+    method: "q01_q99"
+    stats_file: "meta/stats.json"
+    forbid_uncalibrated_mean_std: true
+  gripper_convention:
+    open_value: 1.0
+    closed_value: -1.0
+    require_explicit_sign_declaration: true
+  joint_mapping:
+    require_joint_name_to_idx: true
+    forbid_hardcoded_indices: true
+    strict_joint_set_and_limit_check: true
+  rpc_protocols:
+    openpi: "ws://policy:8000"
+    groot_n17: "tcp://policy:5555"
+    lerobot_async: "grpc://policy:8080"
+  replay_sanity_gate_hc5:
+    gate_id: "G1-0"
+    min_expert_episodes: 10
+    min_replay_success_rate: 0.95
+
+cloud_colab_ultra_20x_hc1:
+  provider: "Google Colab Ultra 20x / GCP GPU Batch"
+  primary_backend: true
+  native_docker: false
+  rt_cores: false
+  forbid_raytraced_sim: true
+  min_vram_gib: 75.0
+  min_vram_bytes: 80530636800  # 75 * 1024**3 (applies to A100_H100_80GB heavy VLA tier)
+  gpu_profiles:
+    L4_22GB:
+      gpu_arg: "L4"
+      vram_gib_nominal: 22.03
+      cu_rate_per_hr: 2.33
+      use_cases:
+        - "MuJoCo 29-DoF EGL & MJWarp stand-up RL"
+        - "ManiSkill 3 SAPIEN Vulkan dual-view IBVS & JEPA"
+        - "4-bit Qwen3-VL-8B-Instruct semantic verification"
+    T4_15GB:
+      gpu_arg: "T4"
+      vram_gib_nominal: 14.56
+      cu_rate_per_hr: 1.17
+      use_cases:
+        - "CDN weight caching & SHA-256 verification"
+        - "Env pack verification & lightweight Vulkan smoke probes"
+    A100_H100_80GB:
+      gpu_arg: "A100"
+      min_vram_gib: 75.0
+      cu_rate_per_hr: 13.08
+      use_cases:
+        - "3B+ VLA (GR00T N1.7-3B, openpi) fine-tuning"
+        - "V-JEPA 2-AC 1.32B fine-tuning & large-batch multi-task runs"
+  vulkan_egl_icd_bootstrap:
+    egl_icd_file: "/usr/share/glvnd/egl_vendor.d/10_nvidia.json"
+    egl_library: "/usr/lib64-nvidia/libEGL_nvidia.so.0"
+    vulkan_icd_file: "/usr/share/vulkan/icd.d/nvidia_icd.json"
+    vulkan_library: "/usr/lib64-nvidia/libGLX_nvidia.so.0"
+  verified_cloud_assets:
+    drive_root: "gdrive:Embodied_AI_Cloud"
+    env_packs:
+      emb_mujoco_cu124:
+        path: "gdrive:Embodied_AI_Cloud/env_packs/noble/emb-mujoco-cu124.tar.zst"
+        bytes: 2528137033
+        sha256: "046121074b8ecb242668c6e10e3aad3146cad2e8537cac239cdd343b31e2396d"
+      emb_ms3_cu124:
+        path: "gdrive:Embodied_AI_Cloud/env_packs/noble/emb-ms3-cu124.tar.zst"
+        bytes: 2889814132
+        sha256: "db94fd89453ad4cb24ebc8c9fada0b9e3dcc22873f9c3bbe22c75607a57ec72a"
+    weights:
+      dinov2_small_safetensors:
+        path: "gdrive:Embodied_AI_Cloud/weights/dinov2-small/model.safetensors"
+        bytes: 88249960
+        sha256: "ae1e99fcefd534ed978cdeb8326f08030c96e28b7a81ffcbc98a857c84d14be1"
+      vjepa2_ac_vitg:
+        path: "gdrive:Embodied_AI_Cloud/weights/vjepa2/vjepa2-ac-vitg.pt"
+        bytes: 11760743310
+        sha256: "0b5e3c4bf77a473cd8c61d32fbd87b28cdbba043fb3b8267f3b8bcfb1d5b9e6b"
+    datasets_root: "gdrive:Embodied_AI_Cloud/datasets"
+  local_scratch_dir: "/content/scratch"
+  state_dir_env: "EMBODIED_STATE_DIR"
+  state_dir_default: "~/.cache/embodied_colab"
+  forbid_direct_drive_fuse_training_writes: true
+  ram_only_token_refresh_path: "/dev/shm/.rclone_refresh.json"
+  unconditional_secret_shred_in_finally: true
+  min_rate_limit_backoff_s: 65.0
+  checkpoint_sync_interval_min: 15
+  checkpoint_sync_timeout_s: 180
+  resume_mode: "auto"
+  auto_unassign_on_exit: true
+
+safety_and_license_firewall_hc6:
+  immutable_safety_fsm_path: "stacks/stack_b/safety_fsm.py"
+  immutable_safety_fsm_sha256: "019ad80323875adbc90811eb0cfa4f85e21bf0d5de181ed8a72a67db219a1ef1"
+  commercial_safe_root: "/scratch/embodied"
+  research_nc_only_root: "/scratch/embodied/research_nc_only"
+  allowed_tiers: ["commercial_safe", "research_nc_only"]
+  maniskill3_filter_cc_by_nc_assets: true
+  notices_file: "THIRD_PARTY_NOTICES.md"

@@ -1,0 +1,13 @@
+# Stack A Phase 2 Thin Overlay: Adds SmolVLA (transformers/num2words) + LoRA (peft)
+# Built strictly on top of Phase 1 `emb-policy-a:cu124` (zero torch/CUDA duplication, <150 MB delta).
+ARG BASE_IMAGE=emb-policy-a:cu124
+FROM ${BASE_IMAGE}
+
+ARG PIP_INDEX_URL=https://pypi.org/simple/
+
+RUN umask 0022 && \
+    uv pip install --no-cache --python /opt/venv/bin/python --index-url "${PIP_INDEX_URL}" -c /opt/constraints_cu124.txt \
+      "transformers>=4.57.1,<5.0.0" \
+      "peft>=0.18.0,<1.0.0" \
+      "num2words>=0.5.14,<0.6.0" && \
+    python3 -c "import torch, transformers, peft, num2words; from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy; assert torch.version.cuda == '12.4'; print('emb-policy-a:vla-cu124 OK:', torch.__version__, transformers.__version__, peft.__version__)"

@@ -1,0 +1,3 @@
+# Hard lock PyTorch to CUDA 12.4 (<= 12.8 driver 570.181 ceiling; never pull cu129/cu13)
+torch==2.6.0
+torchvision==0.21.0

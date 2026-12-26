@@ -1,0 +1,18 @@
+# Phase 2 / Wave 1 Track 2 Thin Incremental Container: emb-jepa-ms3:cu124
+# Reuses slimmed emb-sim-ms3:cu124 (ManiSkill 3.0.1 + SAPIEN 3.0.3 + LeRobot 0.4.4 + torch 2.6.0+cu124)
+# and adds only Apache-2.0 transformers + einops/h5py with umask 0022 (NO cross-layer chmod -R copy-up!).
+ARG BASE_IMAGE=emb-sim-ms3:cu124
+FROM ${BASE_IMAGE}
+
+ARG PIP_INDEX_URL=https://pypi.org/simple/
+ARG HF_ENDPOINT=https://huggingface.co
+
+ENV HF_ENDPOINT=${HF_ENDPOINT} \
+    HF_HOME=/scratch/embodied/hf_cache \
+    PYTHONPATH="/scratch/embodied/repos/le-wm:${PYTHONPATH}"
+
+RUN umask 0022 && \
+    uv pip install --no-cache --python /opt/venv/bin/python --index-url "${PIP_INDEX_URL}" \
+      -c /opt/constraints_cu124.txt \
+      "transformers>=4.44,<5.0" "einops>=0.8" h5py && \
+    python3 -c "import torch, transformers, einops, mani_skill, sapien, lerobot, pyarrow, av, h5py, matplotlib, safetensors, scipy; assert torch.version.cuda == '12.4'; print('emb-jepa-ms3:cu124 OK:', torch.__version__, 'transformers', transformers.__version__, 'mani_skill', mani_skill.__version__, 'lerobot', lerobot.__version__)"

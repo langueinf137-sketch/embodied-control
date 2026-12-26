@@ -1,0 +1,62 @@
+# Python / build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+build/
+dist/
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Large binary artifacts (FORBIDDEN in Mac thin control plane)
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.bin
+*.npz
+*.npy
+*.parquet
+*.hdf5
+*.h5
+*.zarr/
+*.mp4
+*.avi
+*.mkv
+*.mov
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.whl
+*.iso
+
+# Runtime outputs & caches
+runs/
+tmp/
+logs/
+.cache/
+wandb/
+outputs/
+multirun/
+
+# Secrets & credentials (NEVER commit)
+.env
+.env.*
+*.pem
+*.key
+*token*
+*secret*
+credentials.json
+rclone.conf
