@@ -536,3 +536,25 @@ def test_dedicated_audit_client_cannot_access_exec():
     audit_hdr = {"Authorization": f"Bearer {r3.json()['access_token']}"}
     assert client.post("/mcp/audit", headers=audit_hdr, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).status_code == 200
     assert client.post("/mcp/exec", headers=audit_hdr, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).status_code == 403
+
+
+def test_tool_schemas_are_gemini_compatible():
+    from cloud_control.mcp_server import AUDIT_WRITE_TOOLS, EXEC_WRITE_TOOLS, READ_ONLY_TOOLS
+
+    def _walk(node: Any, path: str) -> None:
+        if not isinstance(node, dict):
+            return
+        assert "additionalProperties" not in node, f"Forbidden additionalProperties at {path}"
+        assert "minimum" not in node and "maximum" not in node, f"Unsupported bounds at {path}"
+        if "required" in node:
+            assert node["required"], f"Empty required array at {path}"
+        if node.get("type") == "object":
+            props = node.get("properties")
+            assert isinstance(props, dict) and len(props) > 0, f"Empty object schema at {path}"
+            for k, v in props.items():
+                _walk(v, f"{path}.{k}")
+        if node.get("type") == "array" and "items" in node:
+            _walk(node["items"], f"{path}[]")
+
+    for t in READ_ONLY_TOOLS + EXEC_WRITE_TOOLS + AUDIT_WRITE_TOOLS:
+        _walk(t["inputSchema"], t["name"])

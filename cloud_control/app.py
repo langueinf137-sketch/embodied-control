@@ -229,9 +229,20 @@ def create_app(
             )
 
         res = await mcp.handle_jsonrpc(role, body)
+        method = str(body.get("method") or "")
+        tool_name = str((body.get("params") or {}).get("name") or "") if method == "tools/call" else ""
+        is_err = bool(isinstance(res, dict) and ((res.get("result") or {}).get("isError") or "error" in res))
+        print(f"[mcp:{role}] method={method} tool={tool_name or '-'} err={is_err}", flush=True)
         if res is None:
             return Response(status_code=202)
-        return JSONResponse(res)
+        resp_headers: Dict[str, str] = {}
+        if method == "initialize":
+            import secrets as _sec
+
+            resp_headers["Mcp-Session-Id"] = request.headers.get("mcp-session-id") or _sec.token_hex(16)
+        elif request.headers.get("mcp-session-id"):
+            resp_headers["Mcp-Session-Id"] = request.headers["mcp-session-id"]
+        return JSONResponse(res, headers=resp_headers)
 
     @app.get("/mcp/{role}")
     async def mcp_get(
