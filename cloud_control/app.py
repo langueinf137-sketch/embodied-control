@@ -51,6 +51,7 @@ def create_app(
     app.state.mcp = mcp
 
     @app.get("/healthz")
+    @app.get("/status")
     async def healthz() -> Dict[str, Any]:
         return {
             "status": "ok",

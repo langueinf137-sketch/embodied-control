@@ -79,7 +79,7 @@ jobs:
           PY
 
       - name: Compile-check all Python modules
-        run: python3 -m compileall -q bin colab scripts stacks
+        run: python3 -m compileall -q bin colab scripts stacks cloud_control
 
       - name: Run stdlib offline security, template, and Stage M2 contract tests
         run: |
@@ -91,8 +91,8 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          python3 -m pip install numpy scipy matplotlib pytest
+          python3 -m pip install numpy scipy matplotlib pytest fastapi httpx python-multipart
 
-      - name: Run Phase 19A & 19B Wave 0 CPU pytest firewall
+      - name: Run Phase 19A, 19B & Phase 20 Wave 0 CPU pytest firewall
         run: |
-          pytest -v stacks/jepa_lewm/test_phase19a.py stacks/stack_b/test_phase19b.py
+          PYTHONPATH=. pytest -v stacks/jepa_lewm/test_phase19a.py stacks/stack_b/test_phase19b.py cloud_control/tests/test_gateway_and_oauth.py
