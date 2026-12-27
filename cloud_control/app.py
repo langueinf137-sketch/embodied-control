@@ -123,7 +123,7 @@ def create_app(
             request_base_url=_request_base_url(request),
         )
         if kind == "redirect":
-            return RedirectResponse(url=payload, status_code=302)
+            return RedirectResponse(url=payload, status_code=303)
         if kind == "retry_html":
             return HTMLResponse(content=payload, status_code=401)
         return JSONResponse({"error": payload}, status_code=403)
@@ -141,7 +141,7 @@ def create_app(
             code=code, state=state, request_base_url=_request_base_url(request)
         )
         if kind == "redirect":
-            return RedirectResponse(url=payload, status_code=302)
+            return RedirectResponse(url=payload, status_code=303)
         return JSONResponse({"error": payload}, status_code=403)
 
     @app.post("/oauth/token")
@@ -192,6 +192,8 @@ def create_app(
         token_rec = oauth.verify_bearer(authorization)
         if not token_rec:
             return _unauthorized(role, request)
+        if token_rec.get("client_role") == "audit" and role == "exec":
+            return JSONResponse({"error": "forbidden_role_mismatch"}, status_code=403)
 
         try:
             body = await request.json()
