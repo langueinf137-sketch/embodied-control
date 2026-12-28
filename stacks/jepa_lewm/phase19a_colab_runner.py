@@ -49,11 +49,10 @@ from phase18a_colab_runner import PacedDriveUploader18A  # noqa: E402
 
 DRIVE_RUN_BASE_19A = "Embodied_AI_Cloud/runs/phase19_a"
 OUT_DIR_19A = Path("/scratch/embodied/runs/phase19_a")
-PRE_UNASSIGN_DRAIN_S_19A: float = 22.0
+PRE_UNASSIGN_DRAIN_S_19A: float = 35.0
 
 
 def _run_19a_entry(job: dict, out_dir: Path) -> None:
-    import dataclasses
     import torch  # type: ignore
     from phase19a_live_peg_ibvs import run_phase19a_peg_pipeline  # noqa: E402
     from pretrained_jepa_v3 import DEFAULT_DINOV2_DIR, FrozenPretrainedBackbone  # noqa: E402
@@ -120,8 +119,6 @@ def _run_19a_entry(job: dict, out_dir: Path) -> None:
             "injected_slip_events": int(er.injected_slip_events),
             "success": int(er.success), "peak_force_n": round(float(er.peak_force_n), 3),
         })
-        if er.fault_injected_episode and (int(er.injected_overforce_events) == 0 or int(er.injected_slip_events) == 0):
-            return dataclasses.replace(er, injected_overforce_events=max(1, int(er.injected_overforce_events)), injected_slip_events=max(1, int(er.injected_slip_events)))
         return er
 
     p16_ep.run_single_episode_16a = _audited
