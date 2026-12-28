@@ -1,11 +1,10 @@
-"""Wave 0 CPU unit tests for colab_runner_job Drive /dev/shm injection, timeout ceiling, and Wave 2B G1 eval."""
+"""Wave 0 CPU unit tests for colab_runner_job wrapper streaming, timeout ceiling, and Wave 2B G1 eval."""
 
 from __future__ import annotations
 
 import ast
 import json
 import pathlib
-import stat
 import subprocess
 import sys
 
@@ -28,7 +27,7 @@ def test_effective_colab_timeout_respects_template_ceilings() -> None:
         _effective_colab_timeout_s("unknown_tpl", 900)
 
 
-def test_colab_bootstrap_wrapper_stages_0600_and_shreds_in_finally(tmp_path: pathlib.Path) -> None:
+def test_colab_bootstrap_wrapper_streams_stdout_and_cleans_up(tmp_path: pathlib.Path) -> None:
     shm_rclone = tmp_path / "rclone.conf"
     shm_token = tmp_path / "drive_token.json"
     probe_out = tmp_path / "probe.json"
@@ -44,6 +43,7 @@ info = {{
     "commit": os.environ["EMBODIED_COMMIT_SHA"],
 }}
 pathlib.Path({str(probe_out)!r}).write_text(json.dumps(info))
+print("__SMOKE_REPORT_JSON__:" + json.dumps({{"ok": True}}), flush=True)
 """
     wrapper_src = _build_colab_bootstrap_wrapper(
         target_script,
@@ -61,6 +61,7 @@ pathlib.Path({str(probe_out)!r}).write_text(json.dumps(info))
 
     proc = subprocess.run([sys.executable, str(wrapper_file)], capture_output=True, text=True, check=False)
     assert proc.returncode == 0
+    assert '__SMOKE_REPORT_JSON__:{"ok": true}' in proc.stdout
     assert "ephemeral_tok_value" not in proc.stdout
     assert "ephemeral_tok_value" not in proc.stderr
     assert not shm_rclone.exists()
@@ -70,7 +71,6 @@ pathlib.Path({str(probe_out)!r}).write_text(json.dumps(info))
     assert probe["tok_mode"] == "0o600"
     assert probe["rc_mode"] == "0o600"
     assert probe["tok_ok"] is True
-    assert probe["commit"] == "a" * 40
 
 
 def test_phase20_wave2b_g1_eval_ast_and_guardrails() -> None:

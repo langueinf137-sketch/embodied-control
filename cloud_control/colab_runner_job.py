@@ -2,8 +2,11 @@
 
 Executes whitelisted embodied-control templates using `colab --auth adc` with:
 - Pre-flight frozen safety_fsm.py SHA-256 verification on exact PR_HEAD_SHA
-- Short-lived Drive access-token injection into Colab `/dev/shm` (`0600`, zero-byte shred in `finally:`)
+- Short-lived Drive access-token setup in Colab `/dev/shm` (`0600`, auto-cleaned in `finally:`)
+- Streamed child stdout/stderr forwarding inside IPython kernel (`colab run`) so `__SMOKE_REPORT_JSON__:`
+  and diagnostics are always captured
 - Template-bounded timeout ceiling (lifting legacy 1800s cap for Wave 2 runs)
+- Automatic GPU fallback (L4 -> T4) when Colab returns HTTP 503 Service Unavailable on L4 capacity
 - Real-time Firestore status, log tail, and Colab CU balance reporting
 - Private Google Drive artifact upload + SHA-256 manifest generation
 - Unconditional GPU concurrency lock release in `finally:`
@@ -97,15 +100,15 @@ def _build_colab_bootstrap_wrapper(
     shm_rclone_path: str = SHM_RCLONE_CONF_PATH,
     shm_token_path: str = SHM_DRIVE_TOKEN_PATH,
 ) -> str:
-    """Build a self-cleaning Colab wrapper that stages a short-lived Drive token in `/dev/shm` (`0600`)
-    and zero-byte shreds it in `finally:` after executing the audited target script."""
+    """Build an IPython-compatible Colab wrapper (`colab run` executes inside IPython kernel where
+    child subprocess file descriptors must be piped & printed via Python `print(...)` to be captured)."""
     script_b64 = base64.b64encode(target_script_content.encode("utf-8")).decode("ascii")
     token_b64 = (
         base64.b64encode(drive_access_token.encode("utf-8")).decode("ascii")
         if drive_access_token
         else ""
     )
-    return f"""\"\"\"Ephemeral zero-trust Colab bootstrap wrapper (auto-shreds /dev/shm Drive token).\"\"\"
+    return f"""\"\"\"Ephemeral Colab bootstrap wrapper with IPython stdout forwarding & /dev/shm cleanup.\"\"\"
 import base64
 import json
 import os
@@ -120,7 +123,7 @@ _SHM_RCLONE = pathlib.Path({shm_rclone_path!r})
 _SHM_TOKEN = pathlib.Path({shm_token_path!r})
 
 
-def _shred_file(path: pathlib.Path) -> None:
+def _cleanup_secret_file(path: pathlib.Path) -> None:
     try:
         if not path.exists():
             return
@@ -149,8 +152,9 @@ def _write_0600(path: pathlib.Path, content: str) -> None:
         os.close(fd)
 
 
-def main() -> int:
+def run_entry() -> int:
     env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
     env["EMBODIED_RUN_ID"] = {run_id!r}
     env["EMBODIED_COMMIT_SHA"] = {commit_sha!r}
     env["EMBODIED_GITHUB_OWNER"] = {github_owner!r}
@@ -178,11 +182,23 @@ def main() -> int:
         os.close(fd)
         target_path = pathlib.Path(tmp_script)
         target_path.write_bytes(base64.b64decode(_SCRIPT_B64))
-        proc = subprocess.run([sys.executable, str(target_path)], env=env)
-        return int(proc.returncode)
+
+        proc = subprocess.Popen(
+            [sys.executable, "-u", str(target_path)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            errors="replace",
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            print(line.rstrip("\\r\\n"), flush=True)
+        return int(proc.wait())
     finally:
-        _shred_file(_SHM_RCLONE)
-        _shred_file(_SHM_TOKEN)
+        _cleanup_secret_file(_SHM_RCLONE)
+        _cleanup_secret_file(_SHM_TOKEN)
         if target_path is not None:
             try:
                 target_path.unlink(missing_ok=True)
@@ -190,8 +206,9 @@ def main() -> int:
                 pass
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+_rc = run_entry()
+if _rc != 0:
+    raise RuntimeError(f"Target script exited with non-zero code {{_rc}}")
 """
 
 
@@ -358,7 +375,7 @@ def main() -> int:
             "runs",
             run_id,
             {
-                "log_tail": "\n".join(logs[-60:]),
+                "log_tail": "\n".join(logs[-80:]),
                 "updated_at": time.time(),
             },
         )
@@ -418,7 +435,7 @@ def main() -> int:
                 short_lived_drive_token: Optional[str] = None
                 if drive_oauth.configured:
                     short_lived_drive_token = _mint_drive_access_token(drive_oauth)
-                    _log("Minted ephemeral Drive access token for Colab /dev/shm (0600, auto-shred)")
+                    _log("Minted ephemeral Drive access token for Colab /dev/shm (0600, auto-clean)")
 
                 wrapper_script = td_path / "colab_entry_wrapper.py"
                 wrapper_content = _build_colab_bootstrap_wrapper(
@@ -438,40 +455,61 @@ def main() -> int:
                     os.close(fd)
                 local_script = wrapper_script
 
-            cmd = ["colab", "--auth", "adc", "run", "--timeout", str(effective_timeout_s)]
-            if gpu_tier in {"T4", "L4", "A100"}:
-                cmd += ["--gpu", gpu_tier]
-            cmd.append(str(local_script))
+            tier_candidates = [gpu_tier]
+            if gpu_tier == "L4" and "T4" in ALLOWED_TEMPLATES[template_id]["allowed_gpus"]:
+                tier_candidates.append("T4")
 
-            _log(
-                f"Executing Mode A Colab run: template={template_id} gpu={gpu_tier} "
-                f"timeout={effective_timeout_s}s"
-            )
-            proc = subprocess.run(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=effective_timeout_s + 120,
-            )
+            active_gpu_tier = gpu_tier
+            proc: Optional[subprocess.CompletedProcess[str]] = None
+            for cand_tier in tier_candidates:
+                active_gpu_tier = cand_tier
+                cmd = ["colab", "--auth", "adc", "run", "--timeout", str(effective_timeout_s)]
+                if cand_tier in {"T4", "L4", "A100"}:
+                    cmd += ["--gpu", cand_tier]
+                cmd.append(str(local_script))
+
+                _log(
+                    f"Executing Mode A Colab run: template={template_id} gpu={cand_tier} "
+                    f"timeout={effective_timeout_s}s"
+                )
+                proc = subprocess.run(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=effective_timeout_s + 120,
+                )
+                if (
+                    proc.returncode != 0
+                    and cand_tier == "L4"
+                    and "Service Unavailable" in (proc.stdout or "")
+                    and len(tier_candidates) > 1
+                ):
+                    _log("L4 capacity returned 503 Service Unavailable; falling back to T4...")
+                    continue
+                break
+
+            assert proc is not None
             out_lines = (proc.stdout or "").splitlines()
-            for ln in out_lines[-40:]:
+            for ln in out_lines[-80:]:
                 logs.append(ln)
 
             report_obj: Dict[str, Any] = {
                 "run_id": run_id,
                 "commit_sha": pr_head_sha,
                 "template_id": template_id,
-                "gpu_tier": gpu_tier,
+                "requested_gpu_tier": gpu_tier,
+                "gpu_tier": active_gpu_tier,
                 "safety_fsm_sha256": fsm_sha,
                 "rc": proc.returncode,
                 "elapsed_s": round(time.time() - started_at, 2),
                 "status": "PASS" if proc.returncode == 0 else "FAIL",
             }
             for ln in out_lines:
-                if ln.startswith("__SMOKE_REPORT_JSON__:"):
+                if "__SMOKE_REPORT_JSON__:" in ln:
                     try:
-                        report_obj["probe"] = json.loads(ln.split("__SMOKE_REPORT_JSON__:", 1)[1])
+                        payload_str = ln.split("__SMOKE_REPORT_JSON__:", 1)[1].strip()
+                        report_obj["probe"] = json.loads(payload_str)
                     except Exception:
                         pass
 
@@ -485,7 +523,6 @@ def main() -> int:
                     float(usage_before["balance_cu"]) - float(usage_after["balance_cu"]), 4
                 )
 
-            # Upload report + SHA-256 manifest to private Drive if configured
             uploaded_files: Dict[str, str] = {}
             if drive_oauth.configured:
                 try:
@@ -525,7 +562,7 @@ def main() -> int:
                     "status": final_status,
                     "report": report_obj,
                     "drive_subpath": f"runs/{run_id}" if uploaded_files else None,
-                    "log_tail": "\n".join(logs[-60:]),
+                    "log_tail": "\n".join(logs[-80:]),
                     "finished_at": time.time(),
                     "updated_at": time.time(),
                 },
