@@ -1,12 +1,11 @@
 """Phase 20 Wave 2B Track B Real Unitree G1 Stand-Up Closed-Loop Blind Eval (seeds >= 9000).
 
-Executed on Colab L4 (<= 10.0 CU) via `pr_script` with ephemeral `/dev/shm` Drive access token
-injected by `cloud_control/colab_runner_job.py` (mode 0600, zero-byte shredded in `finally:`).
+Executed on Colab GPU (<= 10.0 CU) via `pr_script` with ephemeral `/dev/shm` Drive access token.
 
 Zero-trust invariants:
-- Fetches exact public GitHub commit tarball and verifies frozen `stacks/stack_b/safety_fsm.py` SHA-256.
-- Downloads frozen 100M `phase18b_standup_rl.safetensors` from private Google Drive and verifies exact
-  SHA-256 (`84ed888cc0b039d6de8b522af465aa2288b77286dbe69179e9c146687333bc3c`).
+- Fetches exact public GitHub commit archive and verifies frozen `stacks/stack_b/safety_fsm.py` SHA-256.
+- Downloads frozen 100M `phase18b_standup_rl.safetensors` and `phase8b_inputs` G1 scene/S0 assets from
+  Google Drive (`Embodied_AI_Cloud/`) and verifies all exact SHA-256 digests (`mujoco==3.11.0` for MJB compatibility).
 - Runs REAL Unitree G1 MuJoCo CPU `float64` closed-loop standup (`G1Phase7BEnv`, `BimodalMoEStandupACV18`
   with 96D onboard IMU `actor_obs` routing, `assist_force == 0.0`, `xfrc_applied == 0.0`,
   `pelvis_z >= 0.72 m`, `tilt < 25 deg`, `hold >= 1.0 s`) on brand-new Phase 20 blind seeds `9000..9011`.
@@ -23,12 +22,16 @@ import subprocess
 import sys
 import tarfile
 import time
+import traceback
 import urllib.parse
 import urllib.request
 from typing import Any
 
 FROZEN_SAFETY_FSM_SHA256 = "019ad80323875adbc90811eb0cfa4f85e21bf0d5de181ed8a72a67db219a1ef1"
 FROZEN_18B_CKPT_SHA256 = "84ed888cc0b039d6de8b522af465aa2288b77286dbe69179e9c146687333bc3c"
+EXPECTED_MJB_SHA256 = "d5b84dd0b38ef3b2a93b9d7bfb31d008b466249a028fc0b02936b5f34f5798dd"
+EXPECTED_S0_CONTRACT_SHA256 = "8f623513189968421ce03bae0c89516161fe1ef91f0d6bff21ed698e9c4272f7"
+EXPECTED_S0_POLICY_SHA256 = "7c6013b131985814c64e1c767c20e912ec97f6a030688e58273429320730e87b"
 PRE_UNASSIGN_DRAIN_S: float = 35.0
 
 BLIND_SEEDS_P20_WAVE2B: tuple[int, ...] = tuple(range(9000, 9012))  # 12 blind seeds (6 supine + 6 prone)
@@ -48,8 +51,7 @@ def _load_drive_token() -> str:
     tok_path = os.environ.get("EMBODIED_DRIVE_TOKEN_PATH", "").strip()
     if not tok_path or not pathlib.Path(tok_path).is_file():
         raise RuntimeError(
-            "Missing ephemeral /dev/shm Drive access token (EMBODIED_DRIVE_TOKEN_PATH). "
-            "Redeploy cloud_control/colab_runner_job.py to enable Drive asset bootstrap."
+            "Missing ephemeral /dev/shm Drive access token (EMBODIED_DRIVE_TOKEN_PATH)."
         )
     data = json.loads(pathlib.Path(tok_path).read_text(encoding="utf-8"))
     tok = str(data.get("access_token") or "").strip()
@@ -90,7 +92,7 @@ def _drive_resolve_path(token: str, rel_parts: list[str], *, expect_folder: bool
     return last_item
 
 
-def _drive_download_file(token: str, file_id: str, dest: pathlib.Path) -> pathlib.Path:
+def _drive_download_file(token: str, file_id: str, dest: pathlib.Path, expected_sha256: str = "") -> str:
     dest.parent.mkdir(parents=True, exist_ok=True)
     url = f"{DRIVE_API_V3}/files/{file_id}?alt=media"
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
@@ -100,22 +102,10 @@ def _drive_download_file(token: str, file_id: str, dest: pathlib.Path) -> pathli
             if not chunk:
                 break
             fh.write(chunk)
-    return dest
-
-
-def _drive_download_folder(token: str, folder_id: str, dest_dir: pathlib.Path) -> list[str]:
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    qs = urllib.parse.urlencode(
-        {"q": f"'{folder_id}' in parents and trashed = false", "fields": "files(id,name,mimeType)", "pageSize": 100}
-    )
-    data = _drive_get_json(token, f"{DRIVE_API_V3}/files?{qs}")
-    downloaded: list[str] = []
-    for item in data.get("files", []):
-        if item.get("mimeType") == FOLDER_MIME:
-            continue
-        _drive_download_file(token, item["id"], dest_dir / item["name"])
-        downloaded.append(item["name"])
-    return downloaded
+    got_sha = _sha256_file(dest)
+    if expected_sha256 and got_sha != expected_sha256:
+        raise RuntimeError(f"SHA-256 mismatch for {dest.name}: got={got_sha} expected={expected_sha256}")
+    return got_sha
 
 
 def _fetch_repo_commit(owner: str, repo: str, sha: str, dest: pathlib.Path) -> pathlib.Path:
@@ -126,7 +116,7 @@ def _fetch_repo_commit(owner: str, repo: str, sha: str, dest: pathlib.Path) -> p
         tf.extractall(path=dest)
     roots = [p for p in dest.iterdir() if p.is_dir()]
     if not roots:
-        raise RuntimeError(f"Empty tarball from {url}")
+        raise RuntimeError(f"Empty archive from {url}")
     repo_root = roots[0]
     fsm_sha = _sha256_file(repo_root / "stacks" / "stack_b" / "safety_fsm.py")
     if fsm_sha != FROZEN_SAFETY_FSM_SHA256:
@@ -149,14 +139,23 @@ def _ensure_deps() -> None:
             )
         except OSError:
             pass
-    for mod, pkg in [("mujoco", "mujoco"), ("safetensors", "safetensors")]:
-        try:
-            __import__(mod)
-        except ImportError:
-            subprocess.run([sys.executable, "-m", "pip", "install", "-q", pkg], check=True)
+    # Pin mujoco==3.11.0 to match binary g1_phase7b_scene.mjb format
+    need_mj = True
+    try:
+        import mujoco as _mj  # type: ignore[import-not-found]
+        if getattr(_mj, "__version__", "") == "3.11.0":
+            need_mj = False
+    except ImportError:
+        need_mj = True
+    if need_mj:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "mujoco==3.11.0"], check=True)
+    try:
+        __import__("safetensors")
+    except ImportError:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "safetensors"], check=True)
 
 
-def main() -> int:
+def _execute_eval() -> int:
     t0 = time.monotonic()
     assert min(BLIND_SEEDS_P20_WAVE2B) >= 9000
     assert PRE_UNASSIGN_DRAIN_S >= 35.0
@@ -176,26 +175,25 @@ def main() -> int:
         if str(p) not in sys.path:
             sys.path.insert(0, str(p))
 
-    # Download frozen 100M Phase 18B G1 checkpoint & G1 scene assets from private Drive
     ckpt_item = _drive_resolve_path(
         token, [drive_root, "runs", "phase18_b_live100m", "phase18b_standup_rl.safetensors"]
     )
     ckpt_local = work_dir / "assets" / "phase18b_standup_rl.safetensors"
-    _drive_download_file(token, ckpt_item["id"], ckpt_local)
-    got_ckpt_sha = _sha256_file(ckpt_local)
-    if got_ckpt_sha != FROZEN_18B_CKPT_SHA256:
-        raise RuntimeError(f"Frozen 18B ckpt SHA mismatch: {got_ckpt_sha} != {FROZEN_18B_CKPT_SHA256}")
+    got_ckpt_sha = _drive_download_file(token, ckpt_item["id"], ckpt_local, FROZEN_18B_CKPT_SHA256)
 
-    mjb_item = _drive_resolve_path(token, [drive_root, "runs", "stack_b_phase7b", "g1_phase7b_scene.mjb"])
+    p8_folder = _drive_resolve_path(token, [drive_root, "phase8b_inputs"], expect_folder=True)
+    p8_id = p8_folder["id"]
+    mjb_item = _drive_find_child(token, p8_id, "g1_phase7b_scene.mjb", is_folder=False)
+    s0_contract_item = _drive_find_child(token, p8_id, "s0_contract.json", is_folder=False)
+    s0_policy_item = _drive_find_child(token, p8_id, "g1_s0_policy.safetensors", is_folder=False)
+
     mjb_local = work_dir / "assets" / "g1_phase7b_scene.mjb"
-    _drive_download_file(token, mjb_item["id"], mjb_local)
-
-    s0_folder = _drive_resolve_path(token, [drive_root, "runs", "stack_b", "s0_ckpt_w1"], expect_folder=True)
     s0_dir = work_dir / "assets" / "s0_ckpt_w1"
-    _drive_download_folder(token, s0_folder["id"], s0_dir)
+    got_mjb_sha = _drive_download_file(token, mjb_item["id"], mjb_local, EXPECTED_MJB_SHA256)
+    _drive_download_file(token, s0_contract_item["id"], s0_dir / "s0_contract.json", EXPECTED_S0_CONTRACT_SHA256)
+    _drive_download_file(token, s0_policy_item["id"], s0_dir / "g1_s0_policy.safetensors", EXPECTED_S0_POLICY_SHA256)
 
     import mujoco  # type: ignore[import-not-found]
-    import numpy as np
     import torch
 
     from phase13b_biomech_metrics import format_rate_wilson_95, verify_safety_fsm_unchanged_13b  # noqa: E402
@@ -218,6 +216,7 @@ def main() -> int:
 
     fsm_sha = verify_safety_fsm_unchanged_13b()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
     env = G1Phase7BEnv(mjb_path=mjb_local, ckpt_dir=s0_dir, device=str(device), render_rgb=False)
     try:
         substep_dt = float(env.model.opt.timestep)
@@ -290,8 +289,7 @@ def main() -> int:
             rows.append(row)
             print(
                 f"[p20_w2b] seed={ep_seed} posture={rr['posture_bucket']} "
-                f"max_z={rr['max_pelvis_z_m']:.3f}m rec={rr['recovered']} "
-                f"xfrc={rr['pre_step_xfrc_max_abs_n']:.1f}N",
+                f"max_z={rr['max_pelvis_z_m']:.3f}m hold={rr['hold_duration_s']:.2f}s rec={rr['recovered']}",
                 flush=True,
             )
     finally:
@@ -302,6 +300,7 @@ def main() -> int:
     zero_trust_ok = bool(
         fsm_sha == FROZEN_SAFETY_FSM_SHA256
         and got_ckpt_sha == FROZEN_18B_CKPT_SHA256
+        and got_mjb_sha == EXPECTED_MJB_SHA256
         and all_zero_assist
         and max_xfrc_n == 0.0
         and max_xfrc_nm == 0.0
@@ -312,8 +311,11 @@ def main() -> int:
     report = {
         "phase": "phase20_wave2b_g1_standup_blind_9000plus",
         "elapsed_s": round(time.monotonic() - t0, 3),
+        "gpu_name": gpu_name,
+        "mujoco_version": str(getattr(mujoco, "__version__", "unknown")),
         "safety_fsm_sha256": fsm_sha,
         "frozen_ckpt_sha256": got_ckpt_sha,
+        "mjb_sha256": got_mjb_sha,
         "actor_obs_dim": actor_obs_dim,
         "blind_seed_range": [min(BLIND_SEEDS_P20_WAVE2B), max(BLIND_SEEDS_P20_WAVE2B)],
         "blind_seed_count": len(BLIND_SEEDS_P20_WAVE2B),
@@ -326,10 +328,26 @@ def main() -> int:
         "total_episodes": len(rows),
         "recovery_wilson95": format_rate_wilson_95(recovered_count, len(rows)),
         "posture_breakdown": posture_breakdown,
+        "per_seed_rows": rows,
         "zero_trust_ok": zero_trust_ok,
     }
     print(f"__SMOKE_REPORT_JSON__:{json.dumps(report, sort_keys=True)}", flush=True)
     return 0 if zero_trust_ok else 1
+
+
+def main() -> int:
+    try:
+        return _execute_eval()
+    except Exception as exc:
+        err_report = {
+            "phase": "phase20_wave2b_g1_standup_blind_9000plus",
+            "zero_trust_ok": False,
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+            "traceback": traceback.format_exc()[-1800:],
+        }
+        print(f"__SMOKE_REPORT_JSON__:{json.dumps(err_report, sort_keys=True)}", flush=True)
+        return 1
 
 
 if __name__ == "__main__":
