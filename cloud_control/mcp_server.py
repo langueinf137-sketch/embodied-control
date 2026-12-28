@@ -210,6 +210,66 @@ EXEC_WRITE_TOOLS: List[Dict[str, Any]] = [
         destructive=False,
     ),
     _tool_def(
+        "run_experiment_pipeline",
+        "One-tap full Wave 0 -> Colab GPU pipeline: validates files against frozen/hygiene firewalls, opens Draft PR, and launches an autonomous cloud job that waits for Wave 0 CI green, then automatically runs Colab and uploads Drive reports (<2s async return).",
+        {
+            "title": {"type": "string", "description": "Commit and Draft PR title."},
+            "summary": {
+                "type": "string",
+                "description": "Clean public summary (zero private emails, Drive IDs, or secrets).",
+            },
+            "files": {
+                "type": "array",
+                "description": "List of {path, content} files to commit atomically before CI & Colab.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"},
+                    },
+                    "required": ["path", "content"],
+                },
+            },
+            "template_id": {
+                "type": "string",
+                "enum": list(ALLOWED_TEMPLATES.keys()),
+                "description": "Whitelisted Colab experiment template to run once Wave 0 CI turns green.",
+            },
+            "gpu_tier": {
+                "type": "string",
+                "enum": ["CPU", "T4", "L4", "A100"],
+                "description": "Colab accelerator tier (default from template).",
+            },
+            "cu_budget_limit": {
+                "type": "number",
+                "description": "Hard Colab Compute Unit cap (bounded by template ceiling).",
+            },
+            "max_wall_s": {
+                "type": "integer",
+                "description": "Hard Colab wall-clock timeout in seconds (bounded by template ceiling).",
+            },
+            "script_path": {
+                "type": "string",
+                "description": "Required when template_id='pr_script' (must match stacks/**/*.py or scripts/**/*.py).",
+            },
+            "extra_args_json": {
+                "type": "string",
+                "description": "Optional JSON object string of scalar template parameters.",
+            },
+            "branch_name": {
+                "type": "string",
+                "description": "Optional branch name (default auto-generated phase20/run-<id>).",
+            },
+            "ci_wait_timeout_s": {
+                "type": "integer",
+                "description": "Max seconds to wait for Wave 0 CI before aborting (60-900, default 600).",
+            },
+        },
+        required=["title", "summary", "files", "template_id"],
+        read_only=False,
+        destructive=False,
+    ),
+    _tool_def(
         "approve_merge_and_tag",
         "Squash-merge a Draft PR into main and optionally tag it. Server strictly requires green Wave 0 CI, intact safety_fsm.py SHA-256, and an independent @EmbodiedAudit PASS verdict pinned to pr_head_sha.",
         {
@@ -411,6 +471,8 @@ class EmbodiedMCPServer:
             return await self._tool_submit_wave0_patchset(args)
         if name == "dispatch_colab_wave":
             return await self._tool_dispatch_colab_wave(args)
+        if name == "run_experiment_pipeline":
+            return await self._tool_run_experiment_pipeline(args)
         if name == "approve_merge_and_tag":
             return await self._tool_approve_merge_and_tag(args)
         if name == "abort_run":
@@ -697,6 +759,127 @@ class EmbodiedMCPServer:
             "cu_budget_limit": cu_limit,
             "max_wall_s": max_wall_s,
             "execution_name": disp.get("execution_name"),
+        }
+
+    async def _tool_run_experiment_pipeline(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """Single-confirmation async pipeline: Draft PR -> wait Wave 0 CI -> Colab -> Drive."""
+        template_id = str(args["template_id"]).strip()
+        if template_id not in ALLOWED_TEMPLATES:
+            raise ValueError(f"Unknown template_id: {template_id}")
+        tpl = ALLOWED_TEMPLATES[template_id]
+
+        gpu_tier = str(args.get("gpu_tier") or tpl["default_gpu"]).strip().upper()
+        if gpu_tier not in tpl["allowed_gpus"]:
+            raise ValueError(
+                f"gpu_tier '{gpu_tier}' not allowed for '{template_id}' (allowed: {tpl['allowed_gpus']})"
+            )
+
+        cu_limit = float(args.get("cu_budget_limit") or tpl["default_cu_budget"])
+        cu_ceiling = min(float(tpl["max_cu_budget"]), self.config.hard_cu_budget_ceiling)
+        if cu_limit <= 0 or cu_limit > cu_ceiling:
+            raise ValueError(f"cu_budget_limit must be in (0, {cu_ceiling}]")
+
+        max_wall_s = int(args.get("max_wall_s") or tpl["default_max_wall_s"])
+        if max_wall_s < 60 or max_wall_s > int(tpl["max_wall_s"]):
+            raise ValueError(f"max_wall_s must be in [60, {tpl['max_wall_s']}]")
+
+        script_path = str(args.get("script_path") or "").strip()
+        if template_id == "pr_script":
+            if not SCRIPT_PATH_RE.match(script_path) or ".." in script_path:
+                raise ValueError(
+                    "pr_script requires script_path matching ^(stacks|scripts)/[A-Za-z0-9_./-]+\\.py$"
+                )
+
+        ci_wait_timeout_s = max(60, min(int(args.get("ci_wait_timeout_s") or 600), 900))
+        run_id = f"run-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-{secrets.token_hex(3)}"
+        branch = str(args.get("branch_name") or f"phase20/{run_id}").strip()
+        if not re.match(r"^[A-Za-z0-9._/-]{3,80}$", branch) or branch in {"main", "master"}:
+            raise ValueError(f"Invalid branch name: {branch}")
+
+        # Acquire GPU lock BEFORE opening PR so duplicate pipelines fail fast cleanly
+        locked, lock_state = self.store.acquire_gpu_lock(
+            run_id,
+            gpu_tier=gpu_tier,
+            cu_budget_limit=cu_limit,
+            max_wall_s=max_wall_s + ci_wait_timeout_s,
+        )
+        if not locked:
+            raise RuntimeError(
+                f"GPU concurrency lock busy (held by run_id={lock_state.get('run_id')}, "
+                f"gpu_tier={lock_state.get('gpu_tier')}). Wait or abort_run first."
+            )
+
+        try:
+            pr_res = await self.github.submit_wave0_patchset(
+                branch_name=branch,
+                title=str(args["title"]).strip(),
+                summary=str(args["summary"]).strip(),
+                files=list(args["files"]),
+            )
+            pr_head_sha = str(pr_res["pr_head_sha"])
+            now = time.time()
+            self.store.put_doc(
+                "runs",
+                run_id,
+                {
+                    "run_id": run_id,
+                    "status": "PIPELINE_WAITING_CI",
+                    "branch": pr_res["branch"],
+                    "pr_number": pr_res["pr_number"],
+                    "pr_url": pr_res["pr_url"],
+                    "pr_head_sha": pr_head_sha,
+                    "files_count": pr_res["files_count"],
+                    "template_id": template_id,
+                    "gpu_tier": gpu_tier,
+                    "cu_budget_limit": cu_limit,
+                    "max_wall_s": max_wall_s,
+                    "script_path": script_path,
+                    "created_at": now,
+                    "updated_at": now,
+                },
+            )
+
+            raw_extra = args.get("extra_args")
+            if raw_extra is None and args.get("extra_args_json"):
+                raw_extra = json.loads(str(args["extra_args_json"]))
+
+            disp = await self.dispatcher.dispatch_run(
+                run_id=run_id,
+                pr_head_sha=pr_head_sha,
+                gpu_tier=gpu_tier,
+                template_id=template_id,
+                cu_budget_limit=cu_limit,
+                max_wall_s=max_wall_s,
+                script_path=script_path,
+                extra_args=raw_extra if isinstance(raw_extra, dict) else {},
+                wait_for_wave0_ci=True,
+                ci_wait_timeout_s=ci_wait_timeout_s,
+            )
+        except Exception:
+            self.store.release_gpu_lock(run_id)
+            if self.store.get_doc("runs", run_id):
+                self.store.update_doc(
+                    "runs", run_id, {"status": "PIPELINE_DISPATCH_FAILED", "updated_at": time.time()}
+                )
+            raise
+
+        self.store.update_doc(
+            "runs",
+            run_id,
+            {"execution_name": disp.get("execution_name"), "updated_at": time.time()},
+        )
+        return {
+            "run_id": run_id,
+            "status": "PIPELINE_WAITING_CI",
+            "branch": pr_res["branch"],
+            "pr_number": pr_res["pr_number"],
+            "pr_url": pr_res["pr_url"],
+            "pr_head_sha": pr_head_sha,
+            "template_id": template_id,
+            "gpu_tier": gpu_tier,
+            "cu_budget_limit": cu_limit,
+            "execution_name": disp.get("execution_name"),
+            "next_step": "Poll get_run_status (read-only, no popups) until COLAB_SUCCEEDED, then get_drive_artifacts.",
         }
 
     async def _tool_record_supervisor_verdict(self, args: Dict[str, Any]) -> Dict[str, Any]:

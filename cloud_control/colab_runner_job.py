@@ -207,6 +207,51 @@ print("__SMOKE_REPORT_JSON__:" + json.dumps(info), flush=True)
 """
 
 
+def _wait_for_wave0_ci(
+    owner: str, repo: str, sha: str, timeout_s: int, log_fn: Any
+) -> Tuple[bool, str]:
+    """Poll public GitHub check-runs until Wave 0 CI is all green or fails/times out."""
+    deadline = time.time() + max(60, min(timeout_s, 900))
+    url = f"https://api.github.com/repos/{owner}/{repo}/commits/{sha}/check-runs"
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "embodied-colab-runner/0.20",
+    }
+    log_fn(f"Waiting for Wave 0 CI on {sha[:10]} (timeout={timeout_s}s)...")
+    poll_num = 0
+    while time.time() < deadline:
+        poll_num += 1
+        try:
+            resp = httpx.get(url, headers=headers, timeout=20.0)
+            resp.raise_for_status()
+            runs = resp.json().get("check_runs", [])
+            if runs:
+                failed = [
+                    f"{r.get('name')}:{r.get('conclusion')}"
+                    for r in runs
+                    if r.get("conclusion")
+                    in {"failure", "cancelled", "timed_out", "action_required"}
+                ]
+                if failed:
+                    return False, f"Wave 0 CI failed: {', '.join(failed)}"
+                if all(
+                    r.get("status") == "completed" and r.get("conclusion") == "success"
+                    for r in runs
+                ):
+                    log_fn(f"Wave 0 CI GREEN ({len(runs)} check(s) passed on poll #{poll_num})")
+                    return True, "ok"
+                if poll_num % 3 == 1:
+                    states = [f"{r.get('name')}={r.get('status')}" for r in runs]
+                    log_fn(f"Wave 0 CI in progress: {', '.join(states)}")
+            elif poll_num % 3 == 1:
+                log_fn("Waiting for GitHub Actions check-run to register...")
+        except Exception as exc:
+            log_fn(f"Wave 0 CI poll warning: {exc}")
+        time.sleep(10)
+    return False, f"Timed out waiting {timeout_s}s for Wave 0 CI on {sha[:10]}"
+
+
 def main() -> int:
     run_id = os.environ["RUN_ID"]
     pr_head_sha = os.environ["PR_HEAD_SHA"]
@@ -214,6 +259,8 @@ def main() -> int:
     template_id = os.environ.get("TEMPLATE_ID", "gpu_vulkan_egl_smoke")
     max_wall_s = int(os.environ.get("MAX_WALL_S", "900"))
     script_path = os.environ.get("SCRIPT_PATH", "").strip()
+    wait_ci = os.environ.get("WAIT_FOR_WAVE0_CI", "false").lower() in {"1", "true", "yes"}
+    ci_wait_timeout_s = int(os.environ.get("CI_WAIT_TIMEOUT_S", "600"))
     github_owner = os.environ.get("GITHUB_OWNER", "langueinf137-sketch")
     github_repo = os.environ.get("GITHUB_REPO", "embodied-control")
     gcp_project = os.environ.get("GCP_PROJECT", "embodied-control-mcp")
@@ -241,13 +288,40 @@ def main() -> int:
         if template_id not in ALLOWED_TEMPLATES:
             raise ValueError(f"Template not whitelisted: {template_id}")
 
+        if wait_ci:
+            store.update_doc(
+                "runs",
+                run_id,
+                {
+                    "status": "PIPELINE_WAITING_CI",
+                    "started_at": started_at,
+                    "updated_at": started_at,
+                },
+            )
+            ci_ok, ci_msg = _wait_for_wave0_ci(
+                github_owner, github_repo, pr_head_sha, ci_wait_timeout_s, _log
+            )
+            if not ci_ok:
+                _log(f"Aborting before Colab allocation (0.00 CU spent): {ci_msg}")
+                store.update_doc(
+                    "runs",
+                    run_id,
+                    {
+                        "status": "WAVE0_CI_FAILED",
+                        "error": ci_msg,
+                        "finished_at": time.time(),
+                        "updated_at": time.time(),
+                    },
+                )
+                return 1
+
         store.update_doc(
             "runs",
             run_id,
             {
                 "status": "COLAB_RUNNING",
                 "started_at": started_at,
-                "updated_at": started_at,
+                "updated_at": time.time(),
             },
         )
 

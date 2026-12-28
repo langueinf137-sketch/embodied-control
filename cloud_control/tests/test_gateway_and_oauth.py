@@ -296,8 +296,10 @@ def test_dual_path_separation_and_full_gated_lifecycle():
             json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
         ).json()["result"]["tools"]
     }
-    assert len(exec_tools) == 9
+    assert len(exec_tools) == 10
     assert len(audit_tools) == 6
+    assert "run_experiment_pipeline" in exec_tools
+    assert "run_experiment_pipeline" not in audit_tools
     assert "record_supervisor_verdict" not in exec_tools
     assert "record_supervisor_verdict" in audit_tools
     assert "approve_merge_and_tag" not in audit_tools
@@ -558,3 +560,59 @@ def test_tool_schemas_are_gemini_compatible():
 
     for t in READ_ONLY_TOOLS + EXEC_WRITE_TOOLS + AUDIT_WRITE_TOOLS:
         _walk(t["inputSchema"], t["name"])
+
+
+def test_one_tap_run_experiment_pipeline():
+    client, store, gh, disp = _make_client(ci_green=False, fsm_intact=True)
+    tok = _obtain_token(client)
+    headers = {"Authorization": f"Bearer {tok['access_token']}"}
+
+    # Blocked if trying to modify frozen safety_fsm.py, and GPU lock must be released
+    bad = client.post(
+        "/mcp/exec",
+        headers=headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "run_experiment_pipeline",
+                "arguments": {
+                    "title": "bad",
+                    "summary": "bad",
+                    "files": [{"path": FROZEN_SAFETY_FSM_PATH, "content": "# nope"}],
+                    "template_id": "gpu_vulkan_egl_smoke",
+                },
+            },
+        },
+    ).json()["result"]
+    assert bad["isError"] is True
+    assert store.get_gpu_lock().get("locked") is False
+
+    # Valid 1-tap pipeline creates Draft PR + dispatches job with wait_for_wave0_ci=True
+    ok = client.post(
+        "/mcp/exec",
+        headers=headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "run_experiment_pipeline",
+                "arguments": {
+                    "title": "feat: one tap pipeline test",
+                    "summary": "Clean additive pipeline smoke",
+                    "files": [{"path": "scripts/phase20_pipe_demo.py", "content": "print('hi')\n"}],
+                    "template_id": "gpu_vulkan_egl_smoke",
+                    "gpu_tier": "T4",
+                },
+            },
+        },
+    ).json()["result"]
+    assert ok["isError"] is False
+    data = json.loads(ok["content"][0]["text"])
+    assert data["status"] == "PIPELINE_WAITING_CI"
+    assert data["pr_number"] == 7
+    assert len(disp.dispatched) == 1
+    assert disp.dispatched[0]["wait_for_wave0_ci"] is True
+    assert store.get_gpu_lock().get("locked") is True
