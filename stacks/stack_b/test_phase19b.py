@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Pure-CPU unit tests for Phase 19B (`G1-19`) — Wave 0 Gate."""
+"""Pure-CPU unit tests for Phase 19B (`G1-19`) & Phase 21-22 Wave 0 Auto-Suite Gate."""
 
 from __future__ import annotations
 
 import ast
+import importlib.util
+import inspect
 import json
 import subprocess
 import sys
@@ -14,7 +16,7 @@ import pytest
 STACK_B_DIR = Path(__file__).resolve().parent
 ROOT = STACK_B_DIR.parent.parent
 JEPA_DIR = ROOT / "stacks" / "jepa_lewm"
-for _p in (str(STACK_B_DIR), str(JEPA_DIR)):
+for _p in (str(ROOT), str(STACK_B_DIR), str(JEPA_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -95,3 +97,22 @@ def test_ast_all_phase19b_local_and_lazy_imports_resolve() -> None:
     assert len(files) == 3
     _assert_all_local_imports_resolve(files)
 
+
+def test_phase21_22_wave0_discovered_unit_suites() -> None:
+    """Auto-discover and execute all `stacks/**/test_phase2[12]*.py` unit tests in Wave 0 CI."""
+    stacks_root = ROOT / "stacks"
+    discovered = sorted(stacks_root.rglob("test_phase2[12]*.py"))
+    assert discovered, "Expected at least one Phase 21-22 Wave 0 unit test file under stacks/"
+    executed_fns = 0
+    for mod_path in discovered:
+        mod_name = "_p21_auto_" + "_".join(mod_path.relative_to(ROOT).with_suffix("").parts)
+        spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+        for fn_name, fn_obj in inspect.getmembers(mod, inspect.isfunction):
+            if fn_name.startswith("test_") and fn_obj.__module__ == mod_name:
+                fn_obj()
+                executed_fns += 1
+    assert executed_fns >= 3, f"Expected >=3 executed Phase 21-22 tests, got {executed_fns}"
