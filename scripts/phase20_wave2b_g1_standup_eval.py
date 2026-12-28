@@ -129,19 +129,31 @@ def _ensure_deps() -> None:
             )
         except OSError:
             pass
-    need_mj = True
+
+    pkgs: list[str] = []
     try:
         import mujoco as _mj  # type: ignore[import-not-found]
-        if getattr(_mj, "__version__", "") == "3.11.0":
-            need_mj = False
+        if getattr(_mj, "__version__", "") != "3.11.0":
+            pkgs.append("mujoco==3.11.0")
     except ImportError:
-        need_mj = True
-    if need_mj:
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "mujoco==3.11.0"], check=True)
-    try:
-        __import__("safetensors")
-    except ImportError:
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "safetensors"], check=True)
+        pkgs.append("mujoco==3.11.0")
+
+    for mod, pkg in [
+        ("safetensors", "safetensors"),
+        ("onnxruntime", "onnxruntime"),
+        ("msgpack", "msgpack"),
+        ("zmq", "pyzmq"),
+        ("websockets", "websockets"),
+        ("mujoco_warp", "mujoco-warp==3.11.0"),
+        ("warp", "warp-lang==1.17.0"),
+    ]:
+        try:
+            __import__(mod)
+        except ImportError:
+            pkgs.append(pkg)
+
+    if pkgs:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", *pkgs], check=True)
 
 
 def _execute_eval() -> int:
