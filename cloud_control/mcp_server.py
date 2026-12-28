@@ -37,15 +37,16 @@ def _tool_def(
     read_only: bool = True,
     destructive: bool = False,
 ) -> Dict[str, Any]:
+    schema: Dict[str, Any] = {
+        "type": "object",
+        "properties": properties,
+    }
+    if required:
+        schema["required"] = required
     return {
         "name": name,
         "description": description,
-        "inputSchema": {
-            "type": "object",
-            "properties": properties,
-            "required": required or [],
-            "additionalProperties": False,
-        },
+        "inputSchema": schema,
         "annotations": {
             "readOnlyHint": read_only,
             "destructiveHint": destructive,
@@ -63,8 +64,6 @@ READ_ONLY_TOOLS: List[Dict[str, Any]] = [
             "limit": {
                 "type": "integer",
                 "description": "Max recent runs to return (1-30, default 10).",
-                "minimum": 1,
-                "maximum": 30,
             }
         },
         read_only=True,
@@ -201,9 +200,9 @@ EXEC_WRITE_TOOLS: List[Dict[str, Any]] = [
                 "type": "string",
                 "description": "Required only when template_id='pr_script' (must match stacks/**/*.py or scripts/**/*.py).",
             },
-            "extra_args": {
-                "type": "object",
-                "description": "Optional whitelisted scalar parameters passed to the template.",
+            "extra_args_json": {
+                "type": "string",
+                "description": "Optional JSON object string of scalar template parameters.",
             },
         },
         required=["template_id"],
@@ -662,6 +661,9 @@ class EmbodiedMCPServer:
                 "updated_at": now,
             },
         )
+        raw_extra = args.get("extra_args")
+        if raw_extra is None and args.get("extra_args_json"):
+            raw_extra = json.loads(str(args["extra_args_json"]))
         try:
             disp = await self.dispatcher.dispatch_run(
                 run_id=run_id,
@@ -671,7 +673,7 @@ class EmbodiedMCPServer:
                 cu_budget_limit=cu_limit,
                 max_wall_s=max_wall_s,
                 script_path=script_path,
-                extra_args=args.get("extra_args") or {},
+                extra_args=raw_extra if isinstance(raw_extra, dict) else {},
             )
         except Exception:
             self.store.release_gpu_lock(run_id)

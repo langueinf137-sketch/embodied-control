@@ -123,7 +123,7 @@ def create_app(
             request_base_url=_request_base_url(request),
         )
         if kind == "redirect":
-            return RedirectResponse(url=payload, status_code=302)
+            return RedirectResponse(url=payload, status_code=303)
         if kind == "retry_html":
             return HTMLResponse(content=payload, status_code=401)
         return JSONResponse({"error": payload}, status_code=403)
@@ -141,7 +141,7 @@ def create_app(
             code=code, state=state, request_base_url=_request_base_url(request)
         )
         if kind == "redirect":
-            return RedirectResponse(url=payload, status_code=302)
+            return RedirectResponse(url=payload, status_code=303)
         return JSONResponse({"error": payload}, status_code=403)
 
     @app.post("/oauth/token")
@@ -192,6 +192,8 @@ def create_app(
         token_rec = oauth.verify_bearer(authorization)
         if not token_rec:
             return _unauthorized(role, request)
+        if token_rec.get("client_role") == "audit" and role == "exec":
+            return JSONResponse({"error": "forbidden_role_mismatch"}, status_code=403)
 
         try:
             body = await request.json()
@@ -227,9 +229,20 @@ def create_app(
             )
 
         res = await mcp.handle_jsonrpc(role, body)
+        method = str(body.get("method") or "")
+        tool_name = str((body.get("params") or {}).get("name") or "") if method == "tools/call" else ""
+        is_err = bool(isinstance(res, dict) and ((res.get("result") or {}).get("isError") or "error" in res))
+        print(f"[mcp:{role}] method={method} tool={tool_name or '-'} err={is_err}", flush=True)
         if res is None:
             return Response(status_code=202)
-        return JSONResponse(res)
+        resp_headers: Dict[str, str] = {}
+        if method == "initialize":
+            import secrets as _sec
+
+            resp_headers["Mcp-Session-Id"] = request.headers.get("mcp-session-id") or _sec.token_hex(16)
+        elif request.headers.get("mcp-session-id"):
+            resp_headers["Mcp-Session-Id"] = request.headers["mcp-session-id"]
+        return JSONResponse(res, headers=resp_headers)
 
     @app.get("/mcp/{role}")
     async def mcp_get(

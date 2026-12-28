@@ -152,6 +152,8 @@ def _make_client(*, ci_green: bool = True, fsm_intact: bool = True):
         owner_email="owner@example.com",
         mcp_client_id="static-client-id",
         mcp_client_secret="static-client-secret-xyz",
+        audit_mcp_client_id="static-audit-client-id",
+        audit_mcp_client_secret="static-audit-secret-xyz",
         owner_passkey="super-secret-owner-passkey-1234",
         github_token="fake-test-token-value",
         store_backend="memory",
@@ -206,7 +208,7 @@ def _obtain_token(client: TestClient) -> Dict[str, Any]:
         },
         follow_redirects=False,
     )
-    assert r2.status_code == 302
+    assert r2.status_code == 303
     loc = r2.headers["location"]
     parsed = urllib.parse.urlsplit(loc)
     qs = urllib.parse.parse_qs(parsed.query)
@@ -489,3 +491,70 @@ def test_audit_refuses_pass_when_ci_fails():
     ).json()["result"]
     assert res["isError"] is True
     assert "Wave 0 CI is not all green" in res["content"][0]["text"]
+
+
+def test_dedicated_audit_client_cannot_access_exec():
+    import re
+
+    client, _, _, _ = _make_client()
+    verifier, challenge = _pkce_pair()
+    redirect_uri = "https://oauth-redirect.googleusercontent.com/r/audit-app"
+    r = client.get(
+        "/oauth/authorize",
+        params={
+            "client_id": "static-audit-client-id",
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": "audit-st",
+            "scope": "mcp:audit",
+        },
+    )
+    assert r.status_code == 200
+    login_id = re.search(r'name="login_id" value="([^"]+)"', r.text).group(1)
+    csrf_nonce = re.search(r'name="csrf_nonce" value="([^"]+)"', r.text).group(1)
+    r2 = client.post(
+        "/oauth/approve",
+        data={"login_id": login_id, "csrf_nonce": csrf_nonce, "passkey": "super-secret-owner-passkey-1234"},
+        follow_redirects=False,
+    )
+    assert r2.status_code == 303
+    code = urllib.parse.parse_qs(urllib.parse.urlsplit(r2.headers["location"]).query)["code"][0]
+    r3 = client.post(
+        "/oauth/token",
+        data={
+            "grant_type": "authorization_code",
+            "client_id": "static-audit-client-id",
+            "client_secret": "static-audit-secret-xyz",
+            "code": code,
+            "redirect_uri": redirect_uri,
+            "code_verifier": verifier,
+        },
+    )
+    assert r3.status_code == 200
+    audit_hdr = {"Authorization": f"Bearer {r3.json()['access_token']}"}
+    assert client.post("/mcp/audit", headers=audit_hdr, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).status_code == 200
+    assert client.post("/mcp/exec", headers=audit_hdr, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).status_code == 403
+
+
+def test_tool_schemas_are_gemini_compatible():
+    from cloud_control.mcp_server import AUDIT_WRITE_TOOLS, EXEC_WRITE_TOOLS, READ_ONLY_TOOLS
+
+    def _walk(node: Any, path: str) -> None:
+        if not isinstance(node, dict):
+            return
+        assert "additionalProperties" not in node, f"Forbidden additionalProperties at {path}"
+        assert "minimum" not in node and "maximum" not in node, f"Unsupported bounds at {path}"
+        if "required" in node:
+            assert node["required"], f"Empty required array at {path}"
+        if node.get("type") == "object":
+            props = node.get("properties")
+            assert isinstance(props, dict) and len(props) > 0, f"Empty object schema at {path}"
+            for k, v in props.items():
+                _walk(v, f"{path}.{k}")
+        if node.get("type") == "array" and "items" in node:
+            _walk(node["items"], f"{path}[]")
+
+    for t in READ_ONLY_TOOLS + EXEC_WRITE_TOOLS + AUDIT_WRITE_TOOLS:
+        _walk(t["inputSchema"], t["name"])

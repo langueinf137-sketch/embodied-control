@@ -117,6 +117,8 @@ class GatewayConfig:
     owner_email: str
     mcp_client_id: str
     mcp_client_secret: str
+    audit_mcp_client_id: str = ""
+    audit_mcp_client_secret: str = ""
     owner_passkey: str = ""
     google_oauth_client_id: str = ""
     google_oauth_client_secret: str = ""
@@ -196,6 +198,10 @@ def load_gateway_config() -> GatewayConfig:
         owner_email=str(_get("owner_email", "OWNER_EMAIL", "")).strip().lower(),
         mcp_client_id=str(_get("mcp_client_id", "MCP_CLIENT_ID", "")).strip(),
         mcp_client_secret=str(_get("mcp_client_secret", "MCP_CLIENT_SECRET", "")).strip(),
+        audit_mcp_client_id=str(_get("audit_mcp_client_id", "AUDIT_MCP_CLIENT_ID", "")).strip(),
+        audit_mcp_client_secret=str(
+            _get("audit_mcp_client_secret", "AUDIT_MCP_CLIENT_SECRET", "")
+        ).strip(),
         owner_passkey=str(_get("owner_passkey", "OWNER_PASSKEY", "")).strip(),
         google_oauth_client_id=str(
             _get("google_oauth_client_id", "GOOGLE_OAUTH_CLIENT_ID", "")
