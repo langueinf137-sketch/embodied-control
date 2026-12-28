@@ -2,6 +2,8 @@
 
 Executes whitelisted embodied-control templates using `colab --auth adc` with:
 - Pre-flight frozen safety_fsm.py SHA-256 verification on exact PR_HEAD_SHA
+- Short-lived Drive access-token injection into Colab `/dev/shm` (`0600`, zero-byte shred in `finally:`)
+- Template-bounded timeout ceiling (lifting legacy 1800s cap for Wave 2 runs)
 - Real-time Firestore status, log tail, and Colab CU balance reporting
 - Private Google Drive artifact upload + SHA-256 manifest generation
 - Unconditional GPU concurrency lock release in `finally:`
@@ -9,6 +11,7 @@ Executes whitelisted embodied-control templates using `colab --auth adc` with:
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -36,6 +39,8 @@ DRIVE_API_V3 = "https://www.googleapis.com/drive/v3"
 DRIVE_UPLOAD_V3 = "https://www.googleapis.com/upload/drive/v3"
 FOLDER_MIME = "application/vnd.google-apps.folder"
 SCRIPT_PATH_RE = re.compile(r"^(?:stacks|scripts)/[A-Za-z0-9_./-]+\.py$")
+SHM_RCLONE_CONF_PATH = "/dev/shm/.embodied_rclone.conf"
+SHM_DRIVE_TOKEN_PATH = "/dev/shm/.embodied_drive_token.json"
 
 
 def _load_drive_oauth() -> DriveOAuthConfig:
@@ -68,6 +73,126 @@ def _mint_drive_access_token(oauth: DriveOAuthConfig) -> str:
     )
     resp.raise_for_status()
     return str(resp.json()["access_token"])
+
+
+def _effective_colab_timeout_s(template_id: str, requested_max_wall_s: int) -> int:
+    """Clamp requested wall-clock timeout to the whitelisted template ceiling."""
+    tpl = ALLOWED_TEMPLATES.get(template_id)
+    if tpl is None:
+        raise ValueError(f"Template not whitelisted: {template_id}")
+    ceiling = int(tpl.get("max_wall_s", 1800))
+    return max(60, min(int(requested_max_wall_s), ceiling))
+
+
+def _build_colab_bootstrap_wrapper(
+    target_script_content: str,
+    *,
+    run_id: str,
+    commit_sha: str,
+    github_owner: str,
+    github_repo: str,
+    drive_root: str,
+    drive_access_token: Optional[str] = None,
+    extra_args_json: str = "",
+    shm_rclone_path: str = SHM_RCLONE_CONF_PATH,
+    shm_token_path: str = SHM_DRIVE_TOKEN_PATH,
+) -> str:
+    """Build a self-cleaning Colab wrapper that stages a short-lived Drive token in `/dev/shm` (`0600`)
+    and zero-byte shreds it in `finally:` after executing the audited target script."""
+    script_b64 = base64.b64encode(target_script_content.encode("utf-8")).decode("ascii")
+    token_b64 = (
+        base64.b64encode(drive_access_token.encode("utf-8")).decode("ascii")
+        if drive_access_token
+        else ""
+    )
+    return f"""\"\"\"Ephemeral zero-trust Colab bootstrap wrapper (auto-shreds /dev/shm Drive token).\"\"\"
+import base64
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+_SCRIPT_B64 = {script_b64!r}
+_TOKEN_B64 = {token_b64!r}
+_SHM_RCLONE = pathlib.Path({shm_rclone_path!r})
+_SHM_TOKEN = pathlib.Path({shm_token_path!r})
+
+
+def _shred_file(path: pathlib.Path) -> None:
+    try:
+        if not path.exists():
+            return
+        size = max(64, path.stat().st_size)
+        with open(path, "r+b", buffering=0) as fh:
+            fh.seek(0)
+            fh.write(b"\\x00" * size)
+            fh.flush()
+            os.fsync(fh.fileno())
+        path.unlink(missing_ok=True)
+    except OSError:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _write_0600(path: pathlib.Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.chmod(str(path), 0o600)
+        os.write(fd, content.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def main() -> int:
+    env = os.environ.copy()
+    env["EMBODIED_RUN_ID"] = {run_id!r}
+    env["EMBODIED_COMMIT_SHA"] = {commit_sha!r}
+    env["EMBODIED_GITHUB_OWNER"] = {github_owner!r}
+    env["EMBODIED_GITHUB_REPO"] = {github_repo!r}
+    env["EMBODIED_DRIVE_ROOT"] = {drive_root!r}
+    if {extra_args_json!r}:
+        env["EMBODIED_EXTRA_ARGS_JSON"] = {extra_args_json!r}
+
+    target_path = None
+    try:
+        if _TOKEN_B64:
+            tok = base64.b64decode(_TOKEN_B64).decode("utf-8")
+            rclone_body = (
+                "[gdrive]\\n"
+                "type = drive\\n"
+                "scope = drive\\n"
+                f"token = {{json.dumps({{'access_token': tok}})}}\\n"
+            )
+            _write_0600(_SHM_RCLONE, rclone_body)
+            _write_0600(_SHM_TOKEN, json.dumps({{"access_token": tok}}))
+            env["EMBODIED_RCLONE_CONF"] = str(_SHM_RCLONE)
+            env["EMBODIED_DRIVE_TOKEN_PATH"] = str(_SHM_TOKEN)
+
+        fd, tmp_script = tempfile.mkstemp(prefix="embodied_target_", suffix=".py")
+        os.close(fd)
+        target_path = pathlib.Path(tmp_script)
+        target_path.write_bytes(base64.b64decode(_SCRIPT_B64))
+        proc = subprocess.run([sys.executable, str(target_path)], env=env)
+        return int(proc.returncode)
+    finally:
+        _shred_file(_SHM_RCLONE)
+        _shred_file(_SHM_TOKEN)
+        if target_path is not None:
+            try:
+                target_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
 
 
 def _drive_ensure_folder(access_token: str, parts: List[str]) -> str:
@@ -214,6 +339,7 @@ def main() -> int:
     template_id = os.environ.get("TEMPLATE_ID", "gpu_vulkan_egl_smoke")
     max_wall_s = int(os.environ.get("MAX_WALL_S", "900"))
     script_path = os.environ.get("SCRIPT_PATH", "").strip()
+    extra_args_json = os.environ.get("EXTRA_ARGS_JSON", "").strip()
     github_owner = os.environ.get("GITHUB_OWNER", "langueinf137-sketch")
     github_repo = os.environ.get("GITHUB_REPO", "embodied-control")
     gcp_project = os.environ.get("GCP_PROJECT", "embodied-control-mcp")
@@ -241,6 +367,8 @@ def main() -> int:
         if template_id not in ALLOWED_TEMPLATES:
             raise ValueError(f"Template not whitelisted: {template_id}")
 
+        effective_timeout_s = _effective_colab_timeout_s(template_id, max_wall_s)
+
         store.update_doc(
             "runs",
             run_id,
@@ -258,6 +386,8 @@ def main() -> int:
             f"active={usage_before.get('active_assignments')}"
         )
 
+        drive_oauth = _load_drive_oauth()
+
         with tempfile.TemporaryDirectory(prefix="embodied_run_") as td:
             td_path = Path(td)
             repo_root, fsm_sha = _fetch_and_verify_repo(
@@ -270,33 +400,59 @@ def main() -> int:
                 local_script.write_text(
                     _build_smoke_probe_script(run_id, pr_head_sha), encoding="utf-8"
                 )
-            elif template_id == "pr_script":
-                if not SCRIPT_PATH_RE.match(script_path) or ".." in script_path:
-                    raise ValueError(f"Disallowed script_path: {script_path}")
-                local_script = repo_root / script_path
-                if not local_script.is_file():
-                    raise FileNotFoundError(f"Script not found in commit: {script_path}")
             else:
-                # phase19a_eval / phase19b_eval default entrypoints
-                entry = (
-                    "stacks/jepa_lewm/test_phase19a.py"
-                    if template_id == "phase19a_eval"
-                    else "stacks/stack_b/test_phase19b.py"
-                )
-                local_script = repo_root / entry
+                if template_id == "pr_script":
+                    if not SCRIPT_PATH_RE.match(script_path) or ".." in script_path:
+                        raise ValueError(f"Disallowed script_path: {script_path}")
+                    target_script = repo_root / script_path
+                    if not target_script.is_file():
+                        raise FileNotFoundError(f"Script not found in commit: {script_path}")
+                else:
+                    entry = (
+                        "stacks/jepa_lewm/test_phase19a.py"
+                        if template_id == "phase19a_eval"
+                        else "stacks/stack_b/test_phase19b.py"
+                    )
+                    target_script = repo_root / entry
 
-            cmd = ["colab", "--auth", "adc", "run", "--timeout", str(min(max_wall_s, 1800))]
+                short_lived_drive_token: Optional[str] = None
+                if drive_oauth.configured:
+                    short_lived_drive_token = _mint_drive_access_token(drive_oauth)
+                    _log("Minted ephemeral Drive access token for Colab /dev/shm (0600, auto-shred)")
+
+                wrapper_script = td_path / "colab_entry_wrapper.py"
+                wrapper_content = _build_colab_bootstrap_wrapper(
+                    target_script.read_text(encoding="utf-8"),
+                    run_id=run_id,
+                    commit_sha=pr_head_sha,
+                    github_owner=github_owner,
+                    github_repo=github_repo,
+                    drive_root=drive_root,
+                    drive_access_token=short_lived_drive_token,
+                    extra_args_json=extra_args_json,
+                )
+                fd = os.open(str(wrapper_script), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                try:
+                    os.write(fd, wrapper_content.encode("utf-8"))
+                finally:
+                    os.close(fd)
+                local_script = wrapper_script
+
+            cmd = ["colab", "--auth", "adc", "run", "--timeout", str(effective_timeout_s)]
             if gpu_tier in {"T4", "L4", "A100"}:
                 cmd += ["--gpu", gpu_tier]
             cmd.append(str(local_script))
 
-            _log(f"Executing Mode A Colab run: template={template_id} gpu={gpu_tier}")
+            _log(
+                f"Executing Mode A Colab run: template={template_id} gpu={gpu_tier} "
+                f"timeout={effective_timeout_s}s"
+            )
             proc = subprocess.run(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
-                timeout=max_wall_s + 120,
+                timeout=effective_timeout_s + 120,
             )
             out_lines = (proc.stdout or "").splitlines()
             for ln in out_lines[-40:]:
@@ -330,7 +486,6 @@ def main() -> int:
                 )
 
             # Upload report + SHA-256 manifest to private Drive if configured
-            drive_oauth = _load_drive_oauth()
             uploaded_files: Dict[str, str] = {}
             if drive_oauth.configured:
                 try:
