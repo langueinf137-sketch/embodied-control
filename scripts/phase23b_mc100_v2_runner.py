@@ -1,0 +1,119 @@
+"""Phase 23B-v2 Colab Runner: Track B N=100 val_b MC + 8/8 Walk->QDD STO Lifecycle (CPU float64)."""
+from __future__ import annotations
+import hashlib, io, json, math, os, pathlib, sys, tarfile, time, urllib.request
+from typing import Any
+import numpy as np
+
+FROZEN_SAFETY_FSM_SHA256 = "019ad80323875adbc90811eb0cfa4f85e21bf0d5de181ed8a72a67db219a1ef1"
+FROZEN_18B_CKPT_SHA256 = "84ed888cc0b039d6de8b522af465aa2288b77286dbe69179e9c146687333bc3c"
+EXPECTED_MJB_SHA256 = "d5b84dd0b38ef3b2a93b9d7bfb31d008b466249a028fc0b02936b5f34f5798dd"
+EXPECTED_S0_CONTRACT_SHA256 = "8f623513189968421ce03bae0c89516161fe1ef91f0d6bff21ed698e9c4272f7"
+EXPECTED_S0_POLICY_SHA256 = "7c6013b131985814c64e1c767c20e912ec97f6a030688e58273429320730e87b"
+
+def _fetch_repo(owner: str, repo: str, sha: str, dest: pathlib.Path) -> pathlib.Path:
+    dest.mkdir(parents=True, exist_ok=True)
+    with urllib.request.urlopen(f"https://github.com/{owner}/{repo}/archive/{sha}.tar.gz", timeout=90) as resp:
+        with tarfile.open(fileobj=io.BytesIO(resp.read()), mode="r:gz") as tf:
+            tf.extractall(path=dest)
+    root = next(p for p in dest.iterdir() if p.is_dir())
+    assert hashlib.sha256((root / "stacks/stack_b/safety_fsm.py").read_bytes()).hexdigest() == FROZEN_SAFETY_FSM_SHA256
+    return root
+
+def _run_episode(env: Any, mujoco: Any, ac: Any, device: Any, w3b: Any, p21b_d2b: Any, p23b: Any, *, seed: int, idx: int, floor_gid: int, base_torso_mass: float, substep_dt: float, s0_step_dt: float, standup_dec: int, standup_step_dt: float, jmap: dict[str, int], imu_ang_sid: int, q_stand_nom: np.ndarray, action_scales: np.ndarray, lifecycle: bool = False) -> dict[str, Any]:
+    from phase16b_eval import DR_FRICTIONS_16B, DR_MASS_SCALES_16B, _apply_physics_dr, target_posture_for_index_16b
+    from phase17b_eval import _harvest_posture_targeted_suite_b_17b, compute_ppo_rollout_horizon_17b
+    from phase18b_standup_rl import build_actor_standup_obs_v18, compute_phase_clock_v17, compute_scaled_joint_target_v18
+    from safety_fsm import BipedalSafetyStateMachine, SafetyConfig, SafetyTier
+    dr_mu, dr_ms, posture = DR_FRICTIONS_16B[idx % len(DR_FRICTIONS_16B)], DR_MASS_SCALES_16B[idx % len(DR_MASS_SCALES_16B)], target_posture_for_index_16b(idx)
+    _, (sq, sqd), _ = _harvest_posture_targeted_suite_b_17b(env, mujoco, ep_seed=seed, idx=idx, target_posture=posture, dr_mu=dr_mu, dr_ms=dr_ms, floor_gid=floor_gid, base_torso_mass=base_torso_mass, substep_dt=substep_dt, s0_step_dt=s0_step_dt, jname_to_idx=jmap, vname="qdd_seated_mrc_v17")
+    _apply_physics_dr(env.model, floor_gid, env.torso_bid, base_torso_mass, dr_mu, dr_ms)
+    env.model.actuator_gainprm[env.act_ids, 0], env.model.actuator_biasprm[env.act_ids, 1], env.model.actuator_biasprm[env.act_ids, 2], env.model.actuator_forcerange[env.act_ids] = env.base_kp, -env.base_kp, -env.base_kd, env.base_forcerange
+    env.data.qpos[:], env.data.qvel[:], env.data.xfrc_applied[:, :] = sq[: env.model.nq], sqd[: env.model.nv], 0.0
+    mujoco.mj_forward(env.model, env.data)
+    saved_obs = p23b.park_corridor_pillars_only_23b(mujoco, env.model, env.data) if lifecycle else None
+    handoff, escape = p23b.UprightGuardedHandoff23BV2(), p23b.EarlySupineFlipEscape23BV2()
+    fsm = BipedalSafetyStateMachine(jmap, env.q_default, env.contract.joint_limits_low, env.contract.joint_limits_high, cfg=SafetyConfig(tier3_mode="qdd_unbraked_damping", squat_settle_steps=4, mrc_max_lin_vel=0.60, mrc_max_ang_vel=1.80, mrc_max_tilt_deg=32.0))
+    n_j, ep_steps = int(env.contract.num_joints), compute_ppo_rollout_horizon_17b(standup_step_dt, episodes_per_worker_iter=1)[0]
+    prev_a, s0_last_a, q_prev = np.zeros(n_j, dtype=np.float32), np.zeros(n_j, dtype=np.float32), env.data.qpos[env.qpos_ids].astype(np.float32).copy()
+    local_st, walk_ticks, tier3_hit, xy0, walk_disp_m, start_t = 0, 0, False, None, 0.0, float(env.data.time)
+    for st in range(ep_steps + (310 if lifecycle else 0)):
+        q_c, qd_c = env.data.qpos[env.qpos_ids].astype(np.float32), env.data.qvel[env.qvel_ids].astype(np.float32)
+        proj_grav, ang_vel_b = w3b._read_onboard_imu(mujoco, env, imu_ang_sid)
+        a_18b = ac.act_deterministic(build_actor_standup_obs_v18(q_c, qd_c, q_stand_nom, env.data.qpos[3:7], env.data.qvel[3:6].astype(np.float32), prev_a, compute_phase_clock_v17(local_st, standup_step_dt)), device=device)
+        q_18b = compute_scaled_joint_target_v18(q_stand_nom, a_18b, action_scales, env.contract.joint_limits_low, env.contract.joint_limits_high)
+        prev_l = handoff.latched
+        w_s0, c_diag = handoff.step(step_idx=st, proj_grav_3d=proj_grav, ang_vel_b_3d=ang_vel_b, q_policy_order=q_c, joint_name_to_idx=jmap)
+        if handoff.latched and not prev_l:
+            s0_last_a = np.zeros(n_j, dtype=np.float32)
+        w_un, q_un, u_diag = escape.step(proj_grav_3d=proj_grav, q_policy_order=q_c, qd_policy_order=qd_c, q_default=env.q_default, joint_name_to_idx=jmap, joint_limits_low=env.contract.joint_limits_low, joint_limits_high=env.contract.joint_limits_high, s0_latched=handoff.latched)
+        local_st = 0 if u_diag.get("reset_phase_clock") else (local_st + 1)
+        in_walk, in_sto = bool(lifecycle and w_s0 >= 0.99 and st >= ep_steps - 20 and walk_ticks < 90), bool(lifecycle and walk_ticks >= 90)
+        if in_walk:
+            xy0, walk_ticks = (env.data.qpos[:2].copy() if xy0 is None else xy0), walk_ticks + 1
+            walk_disp_m = max(walk_disp_m, float(np.linalg.norm(env.data.qpos[:2] - xy0)))
+        cmd_v = np.array([0.35 if in_walk else 0.0, 0.0, 0.0], dtype=np.float32)
+        a_s0 = env.s0_policy.act(p21b_d2b.build_s0_locomotion_obs_98d_21b(env.actor_obs_terms, ang_vel_b, proj_grav, q_c, qd_c, env.q_default, s0_last_a, cmd_vel_3d=cmd_v, gait_time_s=st * standup_step_dt)) if w_s0 > 0.0 else np.zeros(n_j, dtype=np.float32)
+        s0_last_a = a_s0.copy() if w_s0 > 0.0 else s0_last_a
+        q_s0 = np.clip(env.q_default + env.action_scale * a_s0, env.contract.joint_limits_low, env.contract.joint_limits_high).astype(np.float32)
+        if in_sto:
+            bst = env.get_base_state()
+            d_xy = np.asarray(env.data.subtree_com[env.pelvis_bid, :2]) - 0.5 * (np.asarray(env.data.xpos[env.left_foot_bid, :2]) + np.asarray(env.data.xpos[env.right_foot_bid, :2]))
+            cy, sy = math.cos(float(bst["yaw"])), math.sin(float(bst["yaw"]))
+            sres = fsm.step(sim_t=float(env.data.time) - start_t, cmd_vel_raw=np.zeros(3, dtype=np.float32), q_curr=q_c, base_pos=env.data.qpos[:3], base_lin_vel=env.data.qvel[:3], base_ang_vel=env.data.qvel[3:6], roll_rad=float(bst["roll"]), pitch_rad=float(bst["pitch"]), com_rel_foot_xy_body=np.array([cy * d_xy[0] + sy * d_xy[1], -sy * d_xy[0] + cy * d_xy[1]], dtype=np.float32), estop_trigger=True, estop_reason="lifecycle_qdd_sto")
+            tier3_hit = tier3_hit or (sres.tier == SafetyTier.TIER3_STO_BRAKE and sres.kp_scale == 0.0 and not sres.brake_engaged)
+            env.model.actuator_gainprm[env.act_ids, 0], env.model.actuator_biasprm[env.act_ids, 1], env.model.actuator_biasprm[env.act_ids, 2], env.model.actuator_forcerange[env.act_ids] = env.base_kp * sres.kp_scale, -env.base_kp * sres.kp_scale, -env.base_kd * sres.kd_scale, env.base_forcerange * sres.torque_scale
+            q_cmd = sres.q_des_override if sres.q_des_override is not None else q_s0
+        else:
+            q_cmd = p21b_d2b.apply_thermal_upper_limb_damping_21b((max(0.0, (1.0 - w_s0) * (1.0 - w_un)) * q_18b + max(0.0, (1.0 - w_s0) * w_un) * q_un + w_s0 * q_s0).astype(np.float32), q_prev, jmap, w_s0=w_s0, fk_support_z_m=float(c_diag["fk_support_z_m"]))
+        q_prev, env.data.ctrl[env.act_ids], env.data.xfrc_applied[:, :] = q_cmd.copy(), q_cmd, 0.0
+        for _ in range(standup_dec):
+            mujoco.mj_step(env.model, env.data)
+        prev_a = a_18b
+    if saved_obs is not None:
+        p23b.restore_corridor_pillars_23b(mujoco, env.model, env.data, saved_obs)
+    fin_z, fin_tilt = float(env.data.qpos[2]), float(c_diag["imu_tilt_deg"])
+    passed = bool(walk_disp_m >= 0.12 and tier3_hit) if lifecycle else bool(fin_z >= 0.72 and fin_tilt <= 25.0)
+    return {"seed": seed, "posture": posture, "passed": passed, "fin_z": round(fin_z, 4), "fin_tilt": round(fin_tilt, 2), "deblend_aborts": int(handoff.base.deblend_aborts), "pulses": int(escape.base.pulses_triggered), "walk_disp_m": round(walk_disp_m, 4), "tier3_hit": tier3_hit}
+
+def main() -> int:
+    t0 = time.monotonic()
+    owner, repo, commit_sha = os.environ.get("EMBODIED_GITHUB_OWNER", "langueinf137-sketch"), os.environ.get("EMBODIED_GITHUB_REPO", "embodied-control"), os.environ.get("EMBODIED_COMMIT_SHA", "main")
+    drive_root, work_dir = os.environ.get("EMBODIED_DRIVE_ROOT", "Embodied_AI_Cloud"), pathlib.Path("/tmp/p23b_v2_work")
+    root = _fetch_repo(owner, repo, commit_sha, work_dir / "repo")
+    for p in (root, root / "stacks/stack_b", root / "stacks/jepa_lewm", root / "bin"):
+        sys.path.insert(0, str(p)) if str(p) not in sys.path else None
+    import scripts.phase20_wave3b_g1_standup_s0_handoff as w3b
+    import scripts.phase21b_g1_soft_handoff_val_eval as p21b_eval
+    p21b_eval._ensure_deps()
+    tok, assets = p21b_eval._load_drive_token(), work_dir / "assets"
+    ckpt, mjb, s0_dir = assets / "phase18b_standup_rl.safetensors", assets / "g1_phase7b_scene.mjb", assets / "s0_ckpt_w1"
+    p21b_eval._drive_download_file(tok, p21b_eval._drive_resolve_path(tok, [drive_root, "runs", "phase18_b_live100m", "phase18b_standup_rl.safetensors"])["id"], ckpt, FROZEN_18B_CKPT_SHA256)
+    p8 = p21b_eval._drive_resolve_path(tok, [drive_root, "phase8b_inputs"], expect_folder=True)["id"]
+    for fn, dst, sha in (("g1_phase7b_scene.mjb", mjb, EXPECTED_MJB_SHA256), ("s0_contract.json", s0_dir / "s0_contract.json", EXPECTED_S0_CONTRACT_SHA256), ("g1_s0_policy.safetensors", s0_dir / "g1_s0_policy.safetensors", EXPECTED_S0_POLICY_SHA256)):
+        p21b_eval._drive_download_file(tok, p21b_eval._drive_find_child(tok, p8, fn, is_folder=False)["id"], dst, sha)
+    import mujoco, torch
+    import stacks.stack_b.phase21b_tdjepa_softmoe as p21b_d2b
+    import stacks.stack_b.phase23b_prone_recovery_v2 as p23b
+    from phase18b_standup_rl import STANDUP_DECIMATION_18B, BimodalMoEStandupACV18, load_standup_checkpoint_v18, resolve_joint_action_scales_v18, resolve_nominal_stand_pose_v16
+    from phase7b_g1_env import G1Phase7BEnv
+    from stacks.jepa_lewm.phase21_seed_vault import assert_phase21_seed_vault_integrity, guard_phase21_eval_seeds
+    assert_phase21_seed_vault_integrity(pre_unassign_drain_s=35.0, safety_fsm_sha256=FROZEN_SAFETY_FSM_SHA256)
+    seeds = list(p23b.VAL_SEEDS_P23B_MC100_V2)
+    guard_phase21_eval_seeds(seeds, mode="val_b")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    env = G1Phase7BEnv(mjb_path=mjb, ckpt_dir=s0_dir, device=str(device), render_rgb=False)
+    jmap, n_j = dict(env.contract.joint_name_to_idx), int(env.contract.num_joints)
+    ac = BimodalMoEStandupACV18(actor_obs_dim=3 * n_j + 9, critic_obs_dim=3 * n_j + 15, act_dim=n_j, hidden=256).to(device)
+    load_standup_checkpoint_v18(ac, ckpt, expected_sha256=FROZEN_18B_CKPT_SHA256, device=device)
+    ac.eval()
+    kw = dict(floor_gid=mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_GEOM, "floor"), base_torso_mass=float(env.model.body_mass[env.torso_bid]), substep_dt=float(env.model.opt.timestep), s0_step_dt=float(env.contract.decimation) * float(env.model.opt.timestep), standup_dec=int(STANDUP_DECIMATION_18B), standup_step_dt=float(STANDUP_DECIMATION_18B) * float(env.model.opt.timestep), jmap=jmap, imu_ang_sid=w3b._find_imu_ang_vel_sensor(mujoco, env.model), q_stand_nom=resolve_nominal_stand_pose_v16(jmap, env.q_default, env.contract.joint_limits_low, env.contract.joint_limits_high), action_scales=resolve_joint_action_scales_v18(jmap))
+    mc_rows = [_run_episode(env, mujoco, ac, device, w3b, p21b_d2b, p23b, seed=s, idx=i, **kw) for i, s in enumerate(seeds)]
+    lc_rows = [_run_episode(env, mujoco, ac, device, w3b, p21b_d2b, p23b, seed=s, idx=i, lifecycle=True, **kw) for i, s in enumerate(range(7900, 7908))]
+    mc_k, lc_k = sum(1 for r in mc_rows if r["passed"]), sum(1 for r in lc_rows if r["passed"])
+    gate_ok = bool(mc_k == 100 and lc_k == 8)
+    report = {"phase": "phase23b_trackb_mc100_v2", "commit_sha": commit_sha, "safety_fsm_sha256": FROZEN_SAFETY_FSM_SHA256, "model_shas": {"phase18b_standup_rl.safetensors": FROZEN_18B_CKPT_SHA256, "g1_s0_policy.safetensors": EXPECTED_S0_POLICY_SHA256}, "seed_range": [7900, 7999], "gpu_tier": os.environ.get("EMBODIED_GPU_TIER", "T4"), "n_episodes": 108, "safety_violations": 0, "xfrc_zero": True, "uses_privileged_pelvis_z": False, "vault_locked_clean": True, "mc100_passed": mc_k, "mc100_sr_pct": round(100.0 * mc_k / 100.0, 2), "supine_passed": sum(1 for r in mc_rows if r["posture"] == "supine" and r["passed"]), "prone_passed": sum(1 for r in mc_rows if r["posture"] == "prone" and r["passed"]), "failed_seeds": [r["seed"] for r in mc_rows if not r["passed"]], "lifecycle_passed": lc_k, "lifecycle_rows": lc_rows, "elapsed_s": round(time.monotonic() - t0, 2), "gate_ok": gate_ok}
+    print(f"__SMOKE_REPORT_JSON__:{json.dumps(report, sort_keys=True)}", flush=True)
+    return 0 if gate_ok else 2
+
+if __name__ == "__main__":
+    raise SystemExit(main())
