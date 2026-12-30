@@ -17,9 +17,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BIN_DIR = ROOT / "bin"
-if str(BIN_DIR) not in sys.path:
-    sys.path.insert(0, str(BIN_DIR))
+SCRIPTS_DIR = ROOT / "scripts"
+for _d in (BIN_DIR, SCRIPTS_DIR):
+    if str(_d) not in sys.path:
+        sys.path.insert(0, str(_d))
 
+import audit_redline_ratchets as ratchets  # noqa: E402
 import colab_embodied_runner as runner  # noqa: E402
 import embodied_colab_ctl as ctl  # noqa: E402
 
@@ -258,6 +261,46 @@ class TestDualTierQuotaGuardPhase9(unittest.TestCase):
                     }
                 with self.assertRaises(RuntimeError):
                     ctl.check_and_reserve_slot("s_l4_vs_ext", "L4", False, 15.0, quota_dir=qdir, allow_dual_tier=True)
+
+
+class TestWave0AntiFakeGreenRatchets(unittest.TestCase):
+    def test_live_repo_ratchets_1_and_2_enforce_on_current_checkout(self) -> None:
+        changed, diff_txt, msg = ratchets.collect_git_diff_context(ROOT)
+        locked = ratchets.verify_readonly_eval_and_physics_locks(ROOT, changed_files=changed, commit_message=msg)
+        self.assertGreaterEqual(len(locked), 5)
+        scanned = ratchets.scan_test_anti_skip_sleep_and_tol_ratchet(ROOT, diff_text=diff_txt, commit_message=msg)
+        self.assertGreaterEqual(scanned, 4)
+
+    def test_adversarial_ratchets_1_2_and_3(self) -> None:
+        with self.assertRaises(ValueError):
+            ratchets.verify_readonly_eval_and_physics_locks(
+                ROOT, changed_files=["stacks/jepa_lewm/phase21_seed_vault.py"], commit_message="sneaky edit"
+            )
+        with self.assertRaises(ValueError):
+            ratchets.verify_readonly_eval_and_physics_locks(
+                ROOT, changed_files=["stacks/stack_b/safety_fsm.py"], commit_message="[ALLOW-SPEC-CHANGE]"
+            )
+        for bad_line in ("@pytest.mark." + "skip", "    time." + "sleep(1)", "    assert ok, " + "atol=0.25"):
+            bad_diff = f"+++ b/stacks/jepa_lewm/test_fake.py\n@@ -1,0 +1,1 @@\n+{bad_line}\n"
+            with self.assertRaises(ValueError):
+                ratchets.scan_diff_for_weakened_assertions(bad_diff)
+
+        good_rep = {
+            "commit_sha": "a" * 40,
+            "safety_fsm_sha256": ratchets.FROZEN_SAFETY_FSM_SHA256,
+            "model_shas": {"ckpt.pt": "b" * 64},
+            "seed_range": [7800, 7899],
+            "gpu_tier": "T4",
+            "n_episodes": 100,
+            "safety_violations": 0,
+            "xfrc_zero": True,
+            "cu_delta": 1.75,
+        }
+        self.assertTrue(ratchets.validate_stage_yield_evidence_report(good_rep)["verified"])
+        with self.assertRaises(ValueError):
+            ratchets.validate_stage_yield_evidence_report({**good_rep, "seed_range": [10000, 10099]})
+        with self.assertRaises(ValueError):
+            ratchets.validate_stage_yield_evidence_report({**good_rep, "xfrc_zero": False})
 
 
 if __name__ == "__main__":
