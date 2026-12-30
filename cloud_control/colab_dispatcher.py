@@ -45,7 +45,10 @@ class ColabJobDispatcher:
         cu_budget_limit: float,
         max_wall_s: int,
         script_path: str = "",
+        slot_id: str = "",
         extra_args: Optional[Dict[str, Any]] = None,
+        wait_for_wave0_ci: bool = False,
+        ci_wait_timeout_s: int = 600,
     ) -> Dict[str, Any]:
         token = self._get_gcp_token()
         env_overrides = [
@@ -56,17 +59,21 @@ class ColabJobDispatcher:
             {"name": "CU_BUDGET_LIMIT", "value": str(cu_budget_limit)},
             {"name": "MAX_WALL_S", "value": str(max_wall_s)},
             {"name": "SCRIPT_PATH", "value": script_path},
+            {"name": "SLOT_ID", "value": slot_id},
             {"name": "EXTRA_ARGS_JSON", "value": json.dumps(extra_args or {})},
+            {"name": "WAIT_FOR_WAVE0_CI", "value": "true" if wait_for_wave0_ci else "false"},
+            {"name": "CI_WAIT_TIMEOUT_S", "value": str(int(ci_wait_timeout_s))},
             {"name": "GITHUB_OWNER", "value": self.config.github_owner},
             {"name": "GITHUB_REPO", "value": self.config.github_repo},
             {"name": "GCP_PROJECT", "value": self.config.gcp_project},
             {"name": "DRIVE_ROOT_FOLDER", "value": self.config.drive_root_folder},
         ]
+        extra_wait = int(ci_wait_timeout_s) if wait_for_wave0_ci else 0
         body = {
             "overrides": {
                 "containerOverrides": [{"env": env_overrides}],
                 "taskCount": 1,
-                "timeout": f"{min(int(max_wall_s) + 600, 21600)}s",
+                "timeout": f"{min(int(max_wall_s) + extra_wait + 600, 21600)}s",
             }
         }
         url = f"{RUN_API_V2}/{self._job_resource()}:run"

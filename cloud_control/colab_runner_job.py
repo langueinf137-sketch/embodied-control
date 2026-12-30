@@ -1,15 +1,16 @@
 """Mode A headless Cloud Run Job runner for Google Colab Ultra 20x.
 
 Executes whitelisted embodied-control templates using `colab --auth adc` with:
+- Pre-flight Wave 0 CI green wait (when dispatched via `run_experiment_pipeline`)
 - Pre-flight frozen safety_fsm.py SHA-256 verification on exact PR_HEAD_SHA
 - Short-lived Drive access-token setup in Colab `/dev/shm` (`0600`, auto-cleaned in `finally:`)
 - Streamed child stdout/stderr forwarding inside IPython kernel (`colab run`) so `__SMOKE_REPORT_JSON__:`
   and diagnostics are always captured
-- Template-bounded timeout ceiling (lifting legacy 1800s cap for Wave 2 runs)
-- Automatic GPU fallback (L4 -> T4) when Colab returns HTTP 503 Service Unavailable on L4 capacity
-- Real-time Firestore status, log tail, and Colab CU balance reporting
+- Template-bounded timeout ceiling up to 18000s (`65.0 CU` `a100_foundry` heavy template)
+- Automatic GPU fallback (L4 -> T4) when Colab returns HTTP 503 on L4 capacity (never downgrading A100 -> T4)
+- Multi-slot concurrency telemetry (`slot_id`, `estimated_run_cu`, `account_cu_delta`)
 - Private Google Drive artifact upload + SHA-256 manifest generation
-- Unconditional GPU concurrency lock release in `finally:`
+- Unconditional per-run sharded GPU concurrency slot release in `finally:`
 """
 
 from __future__ import annotations
@@ -34,6 +35,8 @@ from .config import (
     ALLOWED_TEMPLATES,
     FROZEN_SAFETY_FSM_PATH,
     FROZEN_SAFETY_FSM_SHA256,
+    GPU_TIER_CU_RATE_PER_HR,
+    SCRIPT_ENTRYPOINT_TEMPLATES,
     DriveOAuthConfig,
 )
 from .store import BaseStateStore, create_state_store
@@ -87,6 +90,11 @@ def _effective_colab_timeout_s(template_id: str, requested_max_wall_s: int) -> i
     return max(60, min(int(requested_max_wall_s), ceiling))
 
 
+def _estimate_run_cu(gpu_tier: str, elapsed_s: float) -> float:
+    rate = float(GPU_TIER_CU_RATE_PER_HR.get((gpu_tier or "T4").upper(), 1.17))
+    return round(max(0.0, float(elapsed_s)) / 3600.0 * rate, 4)
+
+
 def _build_colab_bootstrap_wrapper(
     target_script_content: str,
     *,
@@ -97,6 +105,11 @@ def _build_colab_bootstrap_wrapper(
     drive_root: str,
     drive_access_token: Optional[str] = None,
     extra_args_json: str = "",
+    template_id: str = "pr_script",
+    gpu_tier: str = "T4",
+    slot_id: str = "",
+    cu_budget_limit: float = 4.0,
+    max_wall_s: int = 3600,
     shm_rclone_path: str = SHM_RCLONE_CONF_PATH,
     shm_token_path: str = SHM_DRIVE_TOKEN_PATH,
 ) -> str:
@@ -108,7 +121,7 @@ def _build_colab_bootstrap_wrapper(
         if drive_access_token
         else ""
     )
-    return f"""\"\"\"Ephemeral Colab bootstrap wrapper with IPython stdout forwarding & /dev/shm cleanup.\"\"\"
+    return f'''"""Ephemeral Colab bootstrap wrapper with IPython stdout forwarding & /dev/shm cleanup."""
 import base64
 import json
 import os
@@ -160,6 +173,11 @@ def run_entry() -> int:
     env["EMBODIED_GITHUB_OWNER"] = {github_owner!r}
     env["EMBODIED_GITHUB_REPO"] = {github_repo!r}
     env["EMBODIED_DRIVE_ROOT"] = {drive_root!r}
+    env["EMBODIED_TEMPLATE_ID"] = {template_id!r}
+    env["EMBODIED_GPU_TIER"] = {gpu_tier!r}
+    env["EMBODIED_SLOT_ID"] = {slot_id!r}
+    env["EMBODIED_CU_BUDGET_LIMIT"] = {str(cu_budget_limit)!r}
+    env["EMBODIED_MAX_WALL_S"] = {str(max_wall_s)!r}
     if {extra_args_json!r}:
         env["EMBODIED_EXTRA_ARGS_JSON"] = {extra_args_json!r}
 
@@ -171,7 +189,7 @@ def run_entry() -> int:
                 "[gdrive]\\n"
                 "type = drive\\n"
                 "scope = drive\\n"
-                f"token = {{json.dumps({{'access_token': tok}})}}\\n"
+                f"token = {{json.dumps({{'access_token': tok}})}}" + "\\n"
             )
             _write_0600(_SHM_RCLONE, rclone_body)
             _write_0600(_SHM_TOKEN, json.dumps({{"access_token": tok}}))
@@ -209,7 +227,7 @@ def run_entry() -> int:
 _rc = run_entry()
 if _rc != 0:
     raise RuntimeError(f"Target script exited with non-zero code {{_rc}}")
-"""
+'''
 
 
 def _drive_ensure_folder(access_token: str, parts: List[str]) -> str:
@@ -349,14 +367,79 @@ print("__SMOKE_REPORT_JSON__:" + json.dumps(info), flush=True)
 """
 
 
+def _wait_for_wave0_ci(
+    owner: str, repo: str, sha: str, timeout_s: int, log_fn: Any
+) -> Tuple[bool, str]:
+    """Poll public GitHub check-runs until Wave 0 CI is all green or fails/times out."""
+    deadline = time.time() + max(60, min(timeout_s, 900))
+    url = f"https://api.github.com/repos/{owner}/{repo}/commits/{sha}/check-runs"
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "embodied-colab-runner/0.20",
+    }
+    log_fn(f"Waiting for Wave 0 CI on {sha[:10]} (timeout={timeout_s}s)...")
+    poll_num = 0
+    while time.time() < deadline:
+        poll_num += 1
+        try:
+            resp = httpx.get(url, headers=headers, timeout=20.0)
+            resp.raise_for_status()
+            runs = resp.json().get("check_runs", [])
+            if runs:
+                failed = [
+                    f"{r.get('name')}:{r.get('conclusion')}"
+                    for r in runs
+                    if r.get("conclusion")
+                    in {"failure", "cancelled", "timed_out", "action_required"}
+                ]
+                if failed:
+                    return False, f"Wave 0 CI failed: {', '.join(failed)}"
+                if all(
+                    r.get("status") == "completed" and r.get("conclusion") == "success"
+                    for r in runs
+                ):
+                    log_fn(f"Wave 0 CI GREEN ({len(runs)} check(s) passed on poll #{poll_num})")
+                    return True, "ok"
+                if poll_num % 3 == 1:
+                    states = [f"{r.get('name')}={r.get('status')}" for r in runs]
+                    log_fn(f"Wave 0 CI in progress: {', '.join(states)}")
+            elif poll_num % 3 == 1:
+                log_fn("Waiting for GitHub Actions check-run to register...")
+        except Exception as exc:
+            log_fn(f"Wave 0 CI poll warning: {exc}")
+        time.sleep(10)
+    return False, f"Timed out waiting {timeout_s}s for Wave 0 CI on {sha[:10]}"
+
+
+def _validate_target_entrypoint(template_id: str, script_path: str, repo_root: Path) -> Path:
+    if template_id in SCRIPT_ENTRYPOINT_TEMPLATES:
+        if not SCRIPT_PATH_RE.match(script_path) or ".." in script_path:
+            raise ValueError(f"Disallowed script_path for {template_id}: {script_path}")
+        target_script = repo_root / script_path
+        if not target_script.is_file():
+            raise FileNotFoundError(f"Script not found in commit: {script_path}")
+        return target_script
+    entry = (
+        "stacks/jepa_lewm/test_phase19a.py"
+        if template_id == "phase19a_eval"
+        else "stacks/stack_b/test_phase19b.py"
+    )
+    return repo_root / entry
+
+
 def main() -> int:
     run_id = os.environ["RUN_ID"]
     pr_head_sha = os.environ["PR_HEAD_SHA"]
     gpu_tier = os.environ.get("GPU_TIER", "T4").upper()
     template_id = os.environ.get("TEMPLATE_ID", "gpu_vulkan_egl_smoke")
+    cu_budget_limit = float(os.environ.get("CU_BUDGET_LIMIT", "4.0"))
     max_wall_s = int(os.environ.get("MAX_WALL_S", "900"))
     script_path = os.environ.get("SCRIPT_PATH", "").strip()
+    slot_id = os.environ.get("SLOT_ID", "").strip()
     extra_args_json = os.environ.get("EXTRA_ARGS_JSON", "").strip()
+    wait_ci = os.environ.get("WAIT_FOR_WAVE0_CI", "false").lower() in {"1", "true", "yes"}
+    ci_wait_timeout_s = int(os.environ.get("CI_WAIT_TIMEOUT_S", "600"))
     github_owner = os.environ.get("GITHUB_OWNER", "langueinf137-sketch")
     github_repo = os.environ.get("GITHUB_REPO", "embodied-control")
     gcp_project = os.environ.get("GCP_PROJECT", "embodied-control-mcp")
@@ -386,20 +469,35 @@ def main() -> int:
 
         effective_timeout_s = _effective_colab_timeout_s(template_id, max_wall_s)
 
+        if wait_ci:
+            store.update_doc(
+                "runs",
+                run_id,
+                {"status": "WAITING_FOR_WAVE0_CI", "updated_at": time.time()},
+            )
+            ci_ok, ci_msg = _wait_for_wave0_ci(
+                github_owner, github_repo, pr_head_sha, ci_wait_timeout_s, _log
+            )
+            if not ci_ok:
+                raise RuntimeError(ci_msg)
+
+        colab_started_at = time.time()
         store.update_doc(
             "runs",
             run_id,
             {
                 "status": "COLAB_RUNNING",
-                "started_at": started_at,
-                "updated_at": started_at,
+                "slot_id": slot_id or None,
+                "started_at": colab_started_at,
+                "updated_at": colab_started_at,
             },
         )
 
         usage_before = _query_colab_usage()
         store.put_doc("meta", "colab_quota", usage_before)
         _log(
-            f"Colab usage before run: balance={usage_before.get('balance_cu')} CU, "
+            f"Colab usage before run [slot={slot_id or 'legacy'}]: "
+            f"balance={usage_before.get('balance_cu')} CU, "
             f"active={usage_before.get('active_assignments')}"
         )
 
@@ -418,19 +516,7 @@ def main() -> int:
                     _build_smoke_probe_script(run_id, pr_head_sha), encoding="utf-8"
                 )
             else:
-                if template_id == "pr_script":
-                    if not SCRIPT_PATH_RE.match(script_path) or ".." in script_path:
-                        raise ValueError(f"Disallowed script_path: {script_path}")
-                    target_script = repo_root / script_path
-                    if not target_script.is_file():
-                        raise FileNotFoundError(f"Script not found in commit: {script_path}")
-                else:
-                    entry = (
-                        "stacks/jepa_lewm/test_phase19a.py"
-                        if template_id == "phase19a_eval"
-                        else "stacks/stack_b/test_phase19b.py"
-                    )
-                    target_script = repo_root / entry
+                target_script = _validate_target_entrypoint(template_id, script_path, repo_root)
 
                 short_lived_drive_token: Optional[str] = None
                 if drive_oauth.configured:
@@ -447,6 +533,11 @@ def main() -> int:
                     drive_root=drive_root,
                     drive_access_token=short_lived_drive_token,
                     extra_args_json=extra_args_json,
+                    template_id=template_id,
+                    gpu_tier=gpu_tier,
+                    slot_id=slot_id,
+                    cu_budget_limit=cu_budget_limit,
+                    max_wall_s=effective_timeout_s,
                 )
                 fd = os.open(str(wrapper_script), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 try:
@@ -458,10 +549,14 @@ def main() -> int:
             tier_candidates = [gpu_tier]
             if gpu_tier == "L4" and "T4" in ALLOWED_TEMPLATES[template_id]["allowed_gpus"]:
                 tier_candidates.append("T4")
+            elif gpu_tier == "A100":
+                # Transient 503 retry on A100 without downgrading heavy jobs to T4.
+                tier_candidates.append("A100")
 
             active_gpu_tier = gpu_tier
             proc: Optional[subprocess.CompletedProcess[str]] = None
-            for cand_tier in tier_candidates:
+            colab_exec_t0 = time.time()
+            for attempt_idx, cand_tier in enumerate(tier_candidates):
                 active_gpu_tier = cand_tier
                 cmd = ["colab", "--auth", "adc", "run", "--timeout", str(effective_timeout_s)]
                 if cand_tier in {"T4", "L4", "A100"}:
@@ -470,8 +565,9 @@ def main() -> int:
 
                 _log(
                     f"Executing Mode A Colab run: template={template_id} gpu={cand_tier} "
-                    f"timeout={effective_timeout_s}s"
+                    f"slot={slot_id or 'legacy'} budget={cu_budget_limit}CU timeout={effective_timeout_s}s"
                 )
+                colab_exec_t0 = time.time()
                 proc = subprocess.run(
                     cmd,
                     stdout=subprocess.PIPE,
@@ -481,28 +577,38 @@ def main() -> int:
                 )
                 if (
                     proc.returncode != 0
-                    and cand_tier == "L4"
                     and "Service Unavailable" in (proc.stdout or "")
-                    and len(tier_candidates) > 1
+                    and attempt_idx + 1 < len(tier_candidates)
                 ):
-                    _log("L4 capacity returned 503 Service Unavailable; falling back to T4...")
+                    next_tier = tier_candidates[attempt_idx + 1]
+                    if cand_tier == "A100" and next_tier == "A100":
+                        _log("A100 capacity returned transient 503; backing off 20s and retrying A100...")
+                        time.sleep(20)
+                    else:
+                        _log(f"{cand_tier} capacity returned 503 Service Unavailable; falling back to {next_tier}...")
                     continue
                 break
 
             assert proc is not None
+            colab_elapsed_s = round(time.time() - colab_exec_t0, 2)
             out_lines = (proc.stdout or "").splitlines()
             for ln in out_lines[-80:]:
                 logs.append(ln)
 
+            estimated_cu = _estimate_run_cu(active_gpu_tier, colab_elapsed_s)
             report_obj: Dict[str, Any] = {
                 "run_id": run_id,
                 "commit_sha": pr_head_sha,
                 "template_id": template_id,
+                "slot_id": slot_id or None,
                 "requested_gpu_tier": gpu_tier,
                 "gpu_tier": active_gpu_tier,
+                "cu_budget_limit": cu_budget_limit,
                 "safety_fsm_sha256": fsm_sha,
                 "rc": proc.returncode,
                 "elapsed_s": round(time.time() - started_at, 2),
+                "colab_elapsed_s": colab_elapsed_s,
+                "estimated_run_cu": estimated_cu,
                 "status": "PASS" if proc.returncode == 0 else "FAIL",
             }
             for ln in out_lines:
@@ -515,13 +621,20 @@ def main() -> int:
 
             usage_after = _query_colab_usage()
             store.put_doc("meta", "colab_quota", usage_after)
+            concurrent_obs = max(
+                int(usage_before.get("active_assignments") or 0),
+                int(usage_after.get("active_assignments") or 0),
+            )
+            report_obj["concurrent_assignments_observed"] = concurrent_obs
             if (
                 usage_before.get("balance_cu") is not None
                 and usage_after.get("balance_cu") is not None
             ):
-                report_obj["cu_delta"] = round(
+                acct_delta = round(
                     float(usage_before["balance_cu"]) - float(usage_after["balance_cu"]), 4
                 )
+                report_obj["account_cu_delta"] = acct_delta
+                report_obj["cu_delta"] = estimated_cu if concurrent_obs > 1 else acct_delta
 
             uploaded_files: Dict[str, str] = {}
             if drive_oauth.configured:
@@ -582,7 +695,7 @@ def main() -> int:
         )
         return 1
     finally:
-        store.release_gpu_lock(run_id)
+        store.release_gpu_lock(run_id, slot_id=slot_id or None)
 
 
 if __name__ == "__main__":

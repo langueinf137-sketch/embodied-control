@@ -1,7 +1,8 @@
 """Dual-path Streamable HTTP MCP JSON-RPC 2.0 server (/mcp/exec and /mcp/audit).
 
 Enforces strict separation of execution (@EmbodiedExec) and independent audit
-(@EmbodiedAudit) over a shared Firestore + GitHub + Drive + Colab Mode A control plane.
+(@EmbodiedAudit) over a shared Firestore + GitHub + Drive + Colab Mode A control plane,
+with sharded multi-slot GPU concurrency pools (2xA100 + 2xL4) and 65 CU heavy templates.
 """
 
 from __future__ import annotations
@@ -10,13 +11,15 @@ import json
 import re
 import secrets
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .colab_dispatcher import ColabJobDispatcher
 from .config import (
     ALLOWED_TEMPLATES,
     FROZEN_SAFETY_FSM_SHA256,
+    SCRIPT_ENTRYPOINT_TEMPLATES,
     GatewayConfig,
+    gpu_tier_to_pool,
     scan_public_hygiene,
 )
 from .drive_client import DriveClient
@@ -26,6 +29,11 @@ from .store import BaseStateStore
 SUPPORTED_PROTOCOL_VERSIONS = {"2025-11-25", "2025-06-18", "2025-03-26"}
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 SCRIPT_PATH_RE = re.compile(r"^(?:stacks|scripts)/[A-Za-z0-9_./-]+\.py$")
+
+
+def _mint_run_id() -> str:
+    ts = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    return f"run-{ts}-{secrets.token_hex(3)}"
 
 
 def _tool_def(
@@ -59,7 +67,7 @@ def _tool_def(
 READ_ONLY_TOOLS: List[Dict[str, Any]] = [
     _tool_def(
         "list_runs_and_quota",
-        "List recent Phase 20 embodied runs, active GPU lock status, allowed Colab templates, and latest Colab CU balance snapshot.",
+        "List recent embodied runs, sharded multi-slot GPU lock status (2xA100 + 2xL4), allowed Colab templates, and latest Colab CU balance snapshot.",
         {
             "limit": {
                 "type": "integer",
@@ -168,12 +176,12 @@ EXEC_WRITE_TOOLS: List[Dict[str, Any]] = [
     ),
     _tool_def(
         "dispatch_colab_wave",
-        "Acquire atomic GPU lock (max 1 concurrent) and dispatch an asynchronous Mode A headless Colab Ultra run via Cloud Run Job (<2s return).",
+        "Acquire atomic sharded GPU slot lock (2xA100 + 2xL4 concurrent pools) and dispatch an asynchronous Mode A headless Colab Ultra run via Cloud Run Job (<2s return).",
         {
             "template_id": {
                 "type": "string",
                 "enum": list(ALLOWED_TEMPLATES.keys()),
-                "description": "Whitelisted experiment template.",
+                "description": "Whitelisted experiment template (use 'a100_foundry' for up to 65 CU / 18000s heavy runs).",
             },
             "gpu_tier": {
                 "type": "string",
@@ -190,15 +198,15 @@ EXEC_WRITE_TOOLS: List[Dict[str, Any]] = [
             },
             "cu_budget_limit": {
                 "type": "number",
-                "description": "Hard Colab Compute Unit cap for this run (bounded by template ceiling).",
+                "description": "Hard Colab Compute Unit cap for this run (bounded by template ceiling, up to 65.0 CU).",
             },
             "max_wall_s": {
                 "type": "integer",
-                "description": "Hard wall-clock timeout in seconds (bounded by template ceiling).",
+                "description": "Hard wall-clock timeout in seconds (bounded by template ceiling, up to 18000s).",
             },
             "script_path": {
                 "type": "string",
-                "description": "Required only when template_id='pr_script' (must match stacks/**/*.py or scripts/**/*.py).",
+                "description": "Required when template_id is 'pr_script' or 'a100_foundry' (strictly stacks/**/*.py or scripts/**/*.py).",
             },
             "extra_args_json": {
                 "type": "string",
@@ -206,6 +214,66 @@ EXEC_WRITE_TOOLS: List[Dict[str, Any]] = [
             },
         },
         required=["template_id"],
+        read_only=False,
+        destructive=False,
+    ),
+    _tool_def(
+        "run_experiment_pipeline",
+        "One-tap full Wave 0 -> Colab GPU pipeline: validates files against frozen/hygiene firewalls, opens Draft PR, reserves a sharded GPU slot (2xA100 + 2xL4), and launches an autonomous cloud job that waits for Wave 0 CI green before running Colab (<2s async return).",
+        {
+            "title": {"type": "string", "description": "Commit and Draft PR title."},
+            "summary": {
+                "type": "string",
+                "description": "Clean public summary (zero private emails, Drive IDs, or secrets).",
+            },
+            "files": {
+                "type": "array",
+                "description": "List of {path, content} files to commit atomically before CI & Colab.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"},
+                    },
+                    "required": ["path", "content"],
+                },
+            },
+            "template_id": {
+                "type": "string",
+                "enum": list(ALLOWED_TEMPLATES.keys()),
+                "description": "Whitelisted Colab experiment template to run once Wave 0 CI turns green.",
+            },
+            "gpu_tier": {
+                "type": "string",
+                "enum": ["CPU", "T4", "L4", "A100"],
+                "description": "Colab accelerator tier (default from template).",
+            },
+            "branch_name": {
+                "type": "string",
+                "description": "Optional branch name (default auto-generated phase20/run-<id>).",
+            },
+            "cu_budget_limit": {
+                "type": "number",
+                "description": "Hard Colab Compute Unit cap (bounded by template ceiling, up to 65.0 CU).",
+            },
+            "max_wall_s": {
+                "type": "integer",
+                "description": "Hard Colab wall-clock timeout in seconds (bounded by template ceiling).",
+            },
+            "script_path": {
+                "type": "string",
+                "description": "Required when template_id is 'pr_script' or 'a100_foundry' (strictly stacks/**/*.py or scripts/**/*.py).",
+            },
+            "extra_args_json": {
+                "type": "string",
+                "description": "Optional JSON object string of scalar template parameters.",
+            },
+            "ci_wait_timeout_s": {
+                "type": "integer",
+                "description": "Max seconds to wait for Wave 0 CI before aborting (60-900, default 600).",
+            },
+        },
+        required=["title", "summary", "files", "template_id"],
         read_only=False,
         destructive=False,
     ),
@@ -230,12 +298,12 @@ EXEC_WRITE_TOOLS: List[Dict[str, Any]] = [
     ),
     _tool_def(
         "abort_run",
-        "Cancel an active Cloud Run Colab execution, mark the run ABORTED, and release the Firestore GPU concurrency lock.",
+        "Cancel an active Cloud Run Colab execution, mark the run ABORTED, and release its sharded Firestore GPU concurrency slot.",
         {
             "run_id": {"type": "string", "description": "Run ID to abort."},
             "force_release_lock": {
                 "type": "boolean",
-                "description": "Force-release the GPU lock even if run_id mismatches (default false).",
+                "description": "Force-release the run's assigned GPU slot even if run_id mismatches (default false).",
             },
         },
         required=["run_id"],
@@ -314,7 +382,6 @@ class EmbodiedMCPServer:
                 "error": {"code": -32600, "message": "Invalid JSON-RPC 2.0 request"},
             }
 
-        # Notifications have no id and expect no JSON-RPC response body
         if req_id is None and str(method).startswith("notifications/"):
             return None
 
@@ -330,7 +397,7 @@ class EmbodiedMCPServer:
                 "result": {
                     "protocolVersion": chosen_ver,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": server_name, "version": "0.20.0"},
+                    "serverInfo": {"name": server_name, "version": "0.23.0"},
                 },
             }
 
@@ -411,6 +478,8 @@ class EmbodiedMCPServer:
             return await self._tool_submit_wave0_patchset(args)
         if name == "dispatch_colab_wave":
             return await self._tool_dispatch_colab_wave(args)
+        if name == "run_experiment_pipeline":
+            return await self._tool_run_experiment_pipeline(args)
         if name == "approve_merge_and_tag":
             return await self._tool_approve_merge_and_tag(args)
         if name == "abort_run":
@@ -429,6 +498,8 @@ class EmbodiedMCPServer:
             "github_write_enabled": self.config.github_write_enabled,
             "drive_connected": self.drive.configured,
             "gpu_lock": gpu_lock,
+            "gpu_pool_capacities": self.config.gpu_pool_capacities(),
+            "hard_cu_budget_ceiling": self.config.hard_cu_budget_ceiling,
             "colab_quota_snapshot": colab_meta,
             "allowed_templates": {
                 k: {
@@ -446,6 +517,7 @@ class EmbodiedMCPServer:
                     "status": r.get("status"),
                     "template_id": r.get("template_id"),
                     "gpu_tier": r.get("gpu_tier"),
+                    "slot_id": r.get("slot_id"),
                     "pr_number": r.get("pr_number"),
                     "pr_head_sha": r.get("pr_head_sha"),
                     "updated_at": r.get("updated_at"),
@@ -508,162 +580,205 @@ class EmbodiedMCPServer:
         return listing
 
     async def _tool_get_deterministic_audit(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        run_id = str(args.get("run_id", "")).strip()
-        pr_number = args.get("pr_number")
+        run_id = str(args.get("run_id") or "").strip()
+        pr_number_arg = args.get("pr_number")
+        pr_number: Optional[int] = int(pr_number_arg) if pr_number_arg is not None else None
+
         run_doc = self.store.get_doc("runs", run_id) if run_id else None
-        if pr_number is None and run_doc:
-            pr_number = run_doc.get("pr_number")
+        if run_doc and pr_number is None and run_doc.get("pr_number") is not None:
+            pr_number = int(run_doc["pr_number"])
 
-        ref = "main"
-        pr_summary = None
+        commit_sha = ""
+        changed_files_count: Optional[int] = None
         if pr_number is not None:
-            pr_summary = await self.github.get_pr_summary(int(pr_number))
-            ref = str(pr_summary["head_sha"])
+            pr_info = await self.github.get_pr_summary(pr_number)
+            commit_sha = str(pr_info["head_sha"])
+            changed_files_count = len(pr_info.get("changed_files", []))
         elif run_doc and run_doc.get("pr_head_sha"):
-            ref = str(run_doc["pr_head_sha"])
+            commit_sha = str(run_doc["pr_head_sha"])
         else:
-            ref = await self.github.get_branch_head_sha("main")
+            commit_sha = await self.github.get_branch_head_sha("main")
 
-        fsm = await self.github.verify_safety_fsm_sha(ref=ref)
-        ci = await self.github.get_ci_status(ref)
+        fsm_info = await self.github.verify_safety_fsm_sha(ref=commit_sha)
+        ci_info = await self.github.get_ci_status(commit_sha)
 
-        drive_manifest = None
+        drive_manifest: Optional[Dict[str, Any]] = None
+        manifest_ok = True
         if run_id and self.drive.configured:
             try:
-                arts = await self._tool_get_drive_artifacts(
-                    {"run_id": run_id, "include_json_reports": True}
-                )
-                for k, v in (arts.get("parsed_reports") or {}).items():
-                    if k.endswith("_manifest.sha256.json"):
-                        drive_manifest = v
-                        break
+                listing = await self.drive.list_artifacts(f"runs/{run_id}")
+                if listing.get("found"):
+                    for f in listing.get("files", []):
+                        fname = str(f.get("name", ""))
+                        if not f.get("is_folder") and fname.endswith("_manifest.sha256.json"):
+                            drive_manifest = await self.drive.read_json_file(f["id"])
+                            manifest_ok = bool(
+                                drive_manifest.get("all_verified") is True
+                                and drive_manifest.get("safety_fsm_sha256")
+                                == FROZEN_SAFETY_FSM_SHA256
+                            )
+                            break
             except Exception as exc:
                 drive_manifest = {"error": str(exc)}
+                manifest_ok = False
 
-        audit_doc = (
-            self.store.get_doc("audits", f"{run_id}_{ref}") if run_id else None
-        )
-        deterministic_pass = bool(fsm.get("intact")) and bool(ci.get("all_green"))
+        supervisor_audit: Optional[Dict[str, Any]] = None
+        if run_id and commit_sha:
+            supervisor_audit = self.store.get_doc("audits", f"{run_id}_{commit_sha}")
+
         return {
             "run_id": run_id or None,
             "pr_number": pr_number,
-            "commit_sha": ref,
-            "safety_fsm": fsm,
-            "wave0_ci": ci,
-            "deterministic_gate_pass": deterministic_pass,
+            "commit_sha": commit_sha,
+            "safety_fsm": fsm_info,
+            "wave0_ci": ci_info,
+            "deterministic_gate_pass": bool(
+                fsm_info.get("intact") and ci_info.get("all_green") and manifest_ok
+            ),
             "drive_manifest": drive_manifest,
-            "supervisor_audit": audit_doc,
-            "changed_files_count": len((pr_summary or {}).get("changed_files", [])),
+            "supervisor_audit": supervisor_audit,
+            "changed_files_count": changed_files_count,
         }
 
     async def _tool_submit_wave0_patchset(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        run_id = f"run-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-{secrets.token_hex(3)}"
-        branch = str(args.get("branch_name") or f"phase20/{run_id}").strip()
-        if not re.match(r"^[A-Za-z0-9._/-]{3,80}$", branch) or branch in {"main", "master"}:
-            raise ValueError(f"Invalid branch name: {branch}")
-        res = await self.github.submit_wave0_patchset(
-            branch_name=branch,
-            title=str(args["title"]).strip(),
-            summary=str(args["summary"]).strip(),
-            files=list(args["files"]),
+        title = str(args.get("title") or "").strip()
+        summary = str(args.get("summary") or "").strip()
+        files = list(args.get("files") or [])
+        if not title or not summary or not files:
+            raise ValueError("title, summary, and non-empty files are required")
+
+        run_id = _mint_run_id()
+        branch_name = str(args.get("branch_name") or "").strip() or f"phase20/{run_id}"
+
+        pr_res = await self.github.submit_wave0_patchset(
+            branch_name=branch_name,
+            title=title,
+            summary=summary,
+            files=files,
         )
         now = time.time()
-        self.store.put_doc(
-            "runs",
-            run_id,
-            {
-                "run_id": run_id,
-                "status": "WAVE0_CI_RUNNING",
-                "branch": res["branch"],
-                "pr_number": res["pr_number"],
-                "pr_url": res["pr_url"],
-                "pr_head_sha": res["pr_head_sha"],
-                "files_count": res["files_count"],
-                "created_at": now,
-                "updated_at": now,
-            },
-        )
-        return {"run_id": run_id, **res}
+        run_doc = {
+            "run_id": run_id,
+            "status": "WAVE0_CI_RUNNING",
+            "branch": pr_res["branch"],
+            "pr_number": pr_res["pr_number"],
+            "pr_url": pr_res["pr_url"],
+            "pr_head_sha": pr_res["pr_head_sha"],
+            "files_count": pr_res["files_count"],
+            "created_at": now,
+            "updated_at": now,
+        }
+        self.store.put_doc("runs", run_id, run_doc)
+        return {
+            "run_id": run_id,
+            "status": "WAVE0_CI_RUNNING",
+            **pr_res,
+        }
 
-    async def _tool_dispatch_colab_wave(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        template_id = str(args["template_id"]).strip()
+    def _validate_and_normalize_colab_spec(
+        self, args: Dict[str, Any]
+    ) -> Tuple[str, str, float, int, str, Dict[str, Any]]:
+        template_id = str(args.get("template_id") or "").strip()
         if template_id not in ALLOWED_TEMPLATES:
-            raise ValueError(f"Unknown template_id: {template_id}")
+            raise ValueError(f"Template not whitelisted: {template_id}")
         tpl = ALLOWED_TEMPLATES[template_id]
 
         gpu_tier = str(args.get("gpu_tier") or tpl["default_gpu"]).strip().upper()
         if gpu_tier not in tpl["allowed_gpus"]:
             raise ValueError(
-                f"gpu_tier '{gpu_tier}' not allowed for '{template_id}' (allowed: {tpl['allowed_gpus']})"
+                f"GPU tier '{gpu_tier}' is not allowed for template '{template_id}' "
+                f"(allowed: {tpl['allowed_gpus']})"
             )
 
-        cu_limit = float(args.get("cu_budget_limit") or tpl["default_cu_budget"])
-        cu_ceiling = min(float(tpl["max_cu_budget"]), self.config.hard_cu_budget_ceiling)
-        if cu_limit <= 0 or cu_limit > cu_ceiling:
-            raise ValueError(f"cu_budget_limit must be in (0, {cu_ceiling}]")
+        max_cu = min(float(tpl["max_cu_budget"]), float(self.config.hard_cu_budget_ceiling))
+        req_cu = float(args.get("cu_budget_limit") or tpl.get("default_cu_budget", 3.5))
+        if req_cu <= 0 or req_cu > max_cu:
+            raise ValueError(
+                f"cu_budget_limit={req_cu} exceeds allowed range (0, {max_cu}] for '{template_id}'"
+            )
 
-        max_wall_s = int(args.get("max_wall_s") or tpl["default_max_wall_s"])
-        if max_wall_s < 60 or max_wall_s > int(tpl["max_wall_s"]):
-            raise ValueError(f"max_wall_s must be in [60, {tpl['max_wall_s']}]")
+        max_wall_ceiling = int(tpl["max_wall_s"])
+        req_wall = int(args.get("max_wall_s") or tpl.get("default_max_wall_s", 3600))
+        effective_wall_s = max(60, min(req_wall, max_wall_ceiling))
 
         script_path = str(args.get("script_path") or "").strip()
-        if template_id == "pr_script":
-            if not SCRIPT_PATH_RE.match(script_path) or ".." in script_path:
+        if template_id in SCRIPT_ENTRYPOINT_TEMPLATES:
+            if not script_path or not SCRIPT_PATH_RE.match(script_path) or ".." in script_path:
                 raise ValueError(
-                    "pr_script requires script_path matching ^(stacks|scripts)/[A-Za-z0-9_./-]+\\.py$"
+                    f"Template '{template_id}' requires script_path matching stacks/**/*.py or scripts/**/*.py"
                 )
+        else:
+            script_path = ""
+
+        raw_extra = args.get("extra_args")
+        if raw_extra is None and args.get("extra_args_json"):
+            raw_extra = json.loads(str(args["extra_args_json"]))
+        extra_args = raw_extra if isinstance(raw_extra, dict) else {}
+
+        return template_id, gpu_tier, req_cu, effective_wall_s, script_path, extra_args
+
+    async def _tool_dispatch_colab_wave(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        template_id, gpu_tier, cu_limit, max_wall_s, script_path, extra_args = (
+            self._validate_and_normalize_colab_spec(args)
+        )
 
         run_id = str(args.get("run_id") or "").strip()
-        existing = self.store.get_doc("runs", run_id) if run_id else None
+        existing_doc = self.store.get_doc("runs", run_id) if run_id else None
+        if run_id and not existing_doc:
+            raise KeyError(f"Run not found: {run_id}")
         if not run_id:
-            run_id = f"run-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-{secrets.token_hex(3)}"
+            run_id = _mint_run_id()
 
-        pr_head_sha = str(
-            args.get("pr_head_sha") or (existing or {}).get("pr_head_sha") or ""
-        ).strip()
+        pr_head_sha = str(args.get("pr_head_sha") or "").strip()
         if not pr_head_sha:
-            pr_head_sha = await self.github.get_branch_head_sha("main")
+            if existing_doc and existing_doc.get("pr_head_sha"):
+                pr_head_sha = str(existing_doc["pr_head_sha"])
+            else:
+                pr_head_sha = await self.github.get_branch_head_sha("main")
 
-        # Require Wave 0 CI GREEN on target commit before burning any GPU CU
-        ci = await self.github.get_ci_status(pr_head_sha)
-        if not ci.get("all_green"):
-            raise RuntimeError(
-                f"Blocked Colab dispatch: Wave 0 CI is not green on commit {pr_head_sha} "
-                f"(status={ci.get('check_runs')}). Wait for Wave 0 CI success first."
-            )
+        fsm_check = await self.github.verify_safety_fsm_sha(ref=pr_head_sha)
+        if not fsm_check.get("intact"):
+            raise RuntimeError("Refusing Colab dispatch: frozen safety_fsm.py SHA-256 mismatch.")
 
-        locked, lock_state = self.store.acquire_gpu_lock(
+        if existing_doc and existing_doc.get("pr_number"):
+            ci_info = await self.github.get_ci_status(pr_head_sha)
+            if not ci_info.get("all_green"):
+                raise RuntimeError(
+                    f"Refusing Colab dispatch: Wave 0 CI is not all green on {pr_head_sha[:10]}."
+                )
+
+        acquired, lock_info = self.store.acquire_gpu_lock(
             run_id,
             gpu_tier=gpu_tier,
             cu_budget_limit=cu_limit,
             max_wall_s=max_wall_s,
         )
-        if not locked:
+        if not acquired:
+            pool = gpu_tier_to_pool(gpu_tier)
             raise RuntimeError(
-                f"GPU concurrency lock busy (held by run_id={lock_state.get('run_id')}, "
-                f"gpu_tier={lock_state.get('gpu_tier')}). Wait or abort_run first."
+                f"GPU concurrency lock busy for pool '{pool}': {json.dumps(lock_info)}"
             )
 
+        slot_id = str(lock_info.get("slot_id") or "")
         now = time.time()
         self.store.update_doc(
             "runs",
             run_id,
             {
                 "run_id": run_id,
-                "status": "COLAB_DISPATCHED",
+                "pr_head_sha": pr_head_sha,
                 "template_id": template_id,
                 "gpu_tier": gpu_tier,
-                "pr_head_sha": pr_head_sha,
+                "gpu_pool": lock_info.get("pool") or gpu_tier_to_pool(gpu_tier),
+                "slot_id": slot_id,
                 "cu_budget_limit": cu_limit,
                 "max_wall_s": max_wall_s,
-                "script_path": script_path,
-                "created_at": (existing or {}).get("created_at", now),
+                "script_path": script_path or None,
+                "status": "COLAB_DISPATCHING",
+                "created_at": (existing_doc or {}).get("created_at", now),
                 "updated_at": now,
             },
         )
-        raw_extra = args.get("extra_args")
-        if raw_extra is None and args.get("extra_args_json"):
-            raw_extra = json.loads(str(args["extra_args_json"]))
         try:
             disp = await self.dispatcher.dispatch_run(
                 run_id=run_id,
@@ -673,17 +788,18 @@ class EmbodiedMCPServer:
                 cu_budget_limit=cu_limit,
                 max_wall_s=max_wall_s,
                 script_path=script_path,
-                extra_args=raw_extra if isinstance(raw_extra, dict) else {},
+                slot_id=slot_id,
+                extra_args=extra_args,
             )
         except Exception:
-            self.store.release_gpu_lock(run_id)
-            self.store.update_doc("runs", run_id, {"status": "DISPATCH_FAILED", "updated_at": time.time()})
+            self.store.release_gpu_lock(run_id, slot_id=slot_id or None)
             raise
 
         self.store.update_doc(
             "runs",
             run_id,
             {
+                "status": "COLAB_DISPATCHED",
                 "execution_name": disp.get("execution_name"),
                 "updated_at": time.time(),
             },
@@ -691,12 +807,163 @@ class EmbodiedMCPServer:
         return {
             "run_id": run_id,
             "status": "COLAB_DISPATCHED",
+            "pr_head_sha": pr_head_sha,
             "template_id": template_id,
             "gpu_tier": gpu_tier,
-            "pr_head_sha": pr_head_sha,
+            "slot_id": slot_id,
+            "gpu_lock": lock_info,
             "cu_budget_limit": cu_limit,
             "max_wall_s": max_wall_s,
-            "execution_name": disp.get("execution_name"),
+            **disp,
+        }
+
+    async def _tool_run_experiment_pipeline(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        template_id, gpu_tier, cu_limit, max_wall_s, script_path, extra_args = (
+            self._validate_and_normalize_colab_spec(args)
+        )
+        ci_wait_timeout_s = max(60, min(int(args.get("ci_wait_timeout_s") or 600), 900))
+
+        # Pre-check pool capacity before opening PR so we fail fast if all slots in pool are saturated.
+        pool = gpu_tier_to_pool(gpu_tier)
+        lock_snap = self.store.get_gpu_lock()
+        pool_info = (lock_snap.get("pools") or {}).get(pool) or {}
+        if pool_info.get("saturated"):
+            raise RuntimeError(
+                f"GPU concurrency lock busy for pool '{pool}': {json.dumps(pool_info)}"
+            )
+
+        pr_out = await self._tool_submit_wave0_patchset(args)
+        run_id = str(pr_out["run_id"])
+        pr_head_sha = str(pr_out["pr_head_sha"])
+
+        acquired, lock_info = self.store.acquire_gpu_lock(
+            run_id,
+            gpu_tier=gpu_tier,
+            cu_budget_limit=cu_limit,
+            max_wall_s=max_wall_s + ci_wait_timeout_s,
+        )
+        if not acquired:
+            raise RuntimeError(
+                f"GPU concurrency lock busy for pool '{pool}': {json.dumps(lock_info)}"
+            )
+
+        slot_id = str(lock_info.get("slot_id") or "")
+        try:
+            disp = await self.dispatcher.dispatch_run(
+                run_id=run_id,
+                pr_head_sha=pr_head_sha,
+                gpu_tier=gpu_tier,
+                template_id=template_id,
+                cu_budget_limit=cu_limit,
+                max_wall_s=max_wall_s,
+                script_path=script_path,
+                slot_id=slot_id,
+                extra_args=extra_args,
+                wait_for_wave0_ci=True,
+                ci_wait_timeout_s=ci_wait_timeout_s,
+            )
+        except Exception:
+            self.store.release_gpu_lock(run_id, slot_id=slot_id or None)
+            raise
+
+        self.store.update_doc(
+            "runs",
+            run_id,
+            {
+                "status": "PIPELINE_DISPATCHED",
+                "template_id": template_id,
+                "gpu_tier": gpu_tier,
+                "gpu_pool": pool,
+                "slot_id": slot_id,
+                "cu_budget_limit": cu_limit,
+                "max_wall_s": max_wall_s,
+                "script_path": script_path or None,
+                "execution_name": disp.get("execution_name"),
+                "updated_at": time.time(),
+            },
+        )
+        return {
+            **pr_out,
+            "status": "PIPELINE_DISPATCHED",
+            "template_id": template_id,
+            "gpu_tier": gpu_tier,
+            "slot_id": slot_id,
+            "gpu_lock": lock_info,
+            "cu_budget_limit": cu_limit,
+            "max_wall_s": max_wall_s,
+            **disp,
+        }
+
+    async def _tool_approve_merge_and_tag(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        run_id = str(args["run_id"]).strip()
+        pr_number = int(args["pr_number"])
+        expected_head_sha = str(args["expected_head_sha"]).strip()
+        tag_name = str(args.get("tag_name") or "").strip() or None
+
+        audit_id = f"{run_id}_{expected_head_sha}"
+        audit_doc = self.store.get_doc("audits", audit_id)
+        if not audit_doc or audit_doc.get("verdict") != "PASS":
+            raise PermissionError(
+                f"Merge blocked: independent @EmbodiedAudit PASS verdict required for {audit_id}."
+            )
+        if audit_doc.get("pr_head_sha") != expected_head_sha:
+            raise PermissionError("Merge blocked: audited SHA does not match expected_head_sha.")
+
+        fsm = await self.github.verify_safety_fsm_sha(ref=expected_head_sha)
+        if not fsm.get("intact"):
+            raise RuntimeError("Merge blocked: frozen safety_fsm.py SHA-256 mismatch.")
+
+        ci = await self.github.get_ci_status(expected_head_sha)
+        if not ci.get("all_green"):
+            raise RuntimeError("Merge blocked: Wave 0 CI is not all green.")
+
+        merge_res = await self.github.merge_and_tag(
+            pr_number=pr_number,
+            expected_head_sha=expected_head_sha,
+            tag_name=tag_name,
+        )
+        self.store.update_doc(
+            "runs",
+            run_id,
+            {
+                "status": "MERGED_AND_TAGGED" if tag_name else "MERGED",
+                "merged_sha": merge_res.get("merged_sha"),
+                "tag_name": merge_res.get("tag_name"),
+                "updated_at": time.time(),
+            },
+        )
+        return merge_res
+
+    async def _tool_abort_run(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        run_id = str(args["run_id"]).strip()
+        force_release = bool(args.get("force_release_lock", False))
+        doc = self.store.get_doc("runs", run_id) or {}
+        exec_name = str(doc.get("execution_name") or "")
+        slot_id = str(doc.get("slot_id") or "") or None
+
+        cancel_res: Dict[str, Any] = {"cancelled": False, "reason": "no_execution_name"}
+        if exec_name:
+            cancel_res = await self.dispatcher.cancel_execution(exec_name)
+
+        lock_res = self.store.release_gpu_lock(
+            run_id,
+            force=force_release,
+            slot_id=slot_id,
+        )
+        if doc:
+            self.store.update_doc(
+                "runs",
+                run_id,
+                {
+                    "status": "ABORTED",
+                    "updated_at": time.time(),
+                },
+            )
+        return {
+            "run_id": run_id,
+            "status": "ABORTED",
+            "cancel_result": cancel_res,
+            "gpu_lock": lock_res,
         }
 
     async def _tool_record_supervisor_verdict(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -704,126 +971,64 @@ class EmbodiedMCPServer:
         pr_head_sha = str(args["pr_head_sha"]).strip()
         verdict = str(args["verdict"]).strip().upper()
         notes = str(args["notes"]).strip()
-        pr_number = args.get("pr_number")
+        pr_number_arg = args.get("pr_number")
+        pr_number = int(pr_number_arg) if pr_number_arg is not None else None
+        post_summary = bool(args.get("post_clean_pr_summary", False))
+
         if verdict not in {"PASS", "REJECT"}:
-            raise ValueError("verdict must be PASS or REJECT")
+            raise ValueError("verdict must be 'PASS' or 'REJECT'")
+        if len(pr_head_sha) != 40:
+            raise ValueError("pr_head_sha must be an exact 40-char commit SHA")
+
+        hygiene_err = scan_public_hygiene("AUDIT_NOTES.md", notes)
+        if hygiene_err:
+            raise ValueError(f"Audit notes blocked by hygiene gate: {hygiene_err}")
 
         fsm = await self.github.verify_safety_fsm_sha(ref=pr_head_sha)
         ci = await self.github.get_ci_status(pr_head_sha)
+
         if verdict == "PASS":
             if not fsm.get("intact"):
-                raise RuntimeError(
-                    f"Cannot record PASS: safety_fsm.py SHA mismatch ({fsm.get('actual_sha256')} != {FROZEN_SAFETY_FSM_SHA256})"
-                )
+                raise RuntimeError("Cannot record PASS: frozen safety_fsm.py SHA-256 mismatch.")
             if not ci.get("all_green"):
-                raise RuntimeError(
-                    f"Cannot record PASS: Wave 0 CI is not all green for {pr_head_sha}"
-                )
+                raise RuntimeError("Cannot record PASS: Wave 0 CI is not all green.")
 
-        now = time.time()
         audit_id = f"{run_id}_{pr_head_sha}"
-        record = {
+        now = time.time()
+        audit_doc = {
             "audit_id": audit_id,
             "run_id": run_id,
             "pr_number": pr_number,
             "pr_head_sha": pr_head_sha,
             "verdict": verdict,
-            "notes": notes[:4000],
+            "notes": notes,
             "safety_fsm_intact": bool(fsm.get("intact")),
             "wave0_ci_green": bool(ci.get("all_green")),
             "recorded_at": now,
         }
-        self.store.put_doc("audits", audit_id, record)
-        self.store.update_doc(
-            "runs",
-            run_id,
-            {
-                "status": "AUDIT_PASS" if verdict == "PASS" else "AUDIT_REJECT",
-                "audit_verdict": verdict,
-                "audited_sha": pr_head_sha,
-                "updated_at": now,
-            },
-        )
+        self.store.put_doc("audits", audit_id, audit_doc)
 
-        comment_res = None
-        if args.get("post_clean_pr_summary") and pr_number is not None:
-            clean_lines = [
-                f"**Wave 3 Supervisor Verdict**: `{verdict}` (`{pr_head_sha[:10]}`)",
-                f"- `safety_fsm.py` SHA-256 intact: `{fsm.get('intact')}` | Wave 0 CI green: `{ci.get('all_green')}`",
-                f"- Run ID: `{run_id}`",
-            ]
-            # Validate hygiene before ever posting to public PR
-            if not scan_public_hygiene("COMMENT.md", "\n".join(clean_lines)):
-                comment_res = await self.github.post_clean_pr_summary(int(pr_number), clean_lines)
-
-        return {"recorded": True, **record, "pr_comment": comment_res}
-
-    async def _tool_approve_merge_and_tag(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        run_id = str(args["run_id"]).strip()
-        pr_number = int(args["pr_number"])
-        expected_sha = str(args["expected_head_sha"]).strip()
-        tag_name = str(args.get("tag_name") or "").strip() or None
-
-        audit = self.store.get_doc("audits", f"{run_id}_{expected_sha}")
-        if not audit or audit.get("verdict") != "PASS":
-            raise PermissionError(
-                f"Merge blocked: no independent @EmbodiedAudit PASS verdict pinned to {run_id} @ {expected_sha}."
-            )
-
-        fsm = await self.github.verify_safety_fsm_sha(ref=expected_sha)
-        ci = await self.github.get_ci_status(expected_sha)
-        if not fsm.get("intact") or not ci.get("all_green"):
-            raise PermissionError(
-                "Merge blocked: live deterministic verification (safety_fsm SHA / Wave 0 CI) failed."
-            )
-
-        res = await self.github.merge_and_tag(
-            pr_number=pr_number,
-            expected_head_sha=expected_sha,
-            tag_name=tag_name,
-        )
-        now = time.time()
-        self.store.update_doc(
-            "runs",
-            run_id,
-            {
-                "status": "MERGED_AND_TAGGED",
-                "merged_sha": res.get("merged_sha"),
-                "tag_name": res.get("tag_name"),
-                "updated_at": now,
-            },
-        )
-        self.store.put_doc(
-            "ledger",
-            f"{run_id}_{int(now)}",
-            {
-                "schema_version": "2.0",
-                "run_id": run_id,
-                "pr_number": pr_number,
-                "commit_sha": res.get("merged_sha") or expected_sha,
-                "tag_name": tag_name,
-                "safety_fsm_sha256": FROZEN_SAFETY_FSM_SHA256,
-                "verdict": "PASS",
-                "merged_at": now,
-            },
-        )
-        return res
-
-    async def _tool_abort_run(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        run_id = str(args["run_id"]).strip()
-        force_lock = bool(args.get("force_release_lock", False))
-        doc = self.store.get_doc("runs", run_id)
-        cancel_res = None
-        if doc and doc.get("execution_name"):
-            cancel_res = await self.dispatcher.cancel_execution(str(doc["execution_name"]))
-        lock_res = self.store.release_gpu_lock(run_id, force=force_lock)
-        if doc:
+        if self.store.get_doc("runs", run_id):
             self.store.update_doc(
-                "runs", run_id, {"status": "ABORTED", "updated_at": time.time()}
+                "runs",
+                run_id,
+                {
+                    "audit_verdict": verdict,
+                    "audited_sha": pr_head_sha,
+                    "updated_at": now,
+                },
             )
+
+        comment_res: Optional[Dict[str, Any]] = None
+        if post_summary and pr_number is not None:
+            summary_lines = [
+                f"**`@EmbodiedAudit` Verdict**: `{verdict}` on `{pr_head_sha[:10]}`",
+                f"- Frozen `safety_fsm.py` SHA-256 intact: `{bool(fsm.get('intact'))}` | Wave 0 CI green: `{bool(ci.get('all_green'))}`",
+                f"- Findings: {notes[:280]}",
+            ]
+            comment_res = await self.github.post_clean_pr_summary(pr_number, summary_lines)
+
         return {
-            "run_id": run_id,
-            "aborted": True,
-            "cancel_result": cancel_res,
-            "gpu_lock": lock_res,
+            **audit_doc,
+            "pr_comment": comment_res,
         }
