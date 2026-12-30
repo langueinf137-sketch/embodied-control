@@ -1,0 +1,183 @@
+"""Wave 0 CPU unit tests for Phase 21B Wave II (D2b) TD-JEPA + Continuous Soft-MoE Unified Policy."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import torch
+
+from stacks.jepa_lewm.phase21_seed_vault import guard_phase21_eval_seeds
+from stacks.stack_b.phase21b_soft_handoff_cbf import compute_leg_vs_arm_thermal_effort_ratio_21b
+from stacks.stack_b.phase21b_tdjepa_softmoe import (
+    TARGET_TDJEPA_PARAM_MAX_21B,
+    TARGET_TDJEPA_PARAM_MIN_21B,
+    USES_PRIVILEGED_PELVIS_Z_21B_D2B,
+    ProneFloorStallEscape21B,
+    ProneStallConfig21B,
+    TDJEPASoftMoEConfig21B,
+    TDJEPASoftMoEUnified21B,
+    VAL_SEEDS_P21B_HOLDOUT16,
+    apply_thermal_upper_limb_damping_21b,
+    audit_d2b_holdout_and_tail_safety_21b,
+    build_s0_locomotion_obs_98d_21b,
+)
+
+
+def _sample_g1_joint_map_29() -> dict[str, int]:
+    names = [
+        "left_hip_pitch_joint", "left_hip_roll_joint", "left_hip_yaw_joint",
+        "left_knee_joint", "left_ankle_pitch_joint", "left_ankle_roll_joint",
+        "right_hip_pitch_joint", "right_hip_roll_joint", "right_hip_yaw_joint",
+        "right_knee_joint", "right_ankle_pitch_joint", "right_ankle_roll_joint",
+        "waist_yaw_joint", "waist_roll_joint", "waist_pitch_joint",
+        "left_shoulder_pitch_joint", "left_shoulder_roll_joint", "left_shoulder_yaw_joint",
+        "left_elbow_joint", "left_wrist_roll_joint", "left_wrist_pitch_joint", "left_wrist_yaw_joint",
+        "right_shoulder_pitch_joint", "right_shoulder_roll_joint", "right_shoulder_yaw_joint",
+        "right_elbow_joint", "right_wrist_roll_joint", "right_wrist_pitch_joint", "right_wrist_yaw_joint",
+    ]
+    return {nm: i for i, nm in enumerate(names)}
+
+
+def test_d2b_tdjepa_softmoe_param_band_and_loss_step() -> None:
+    assert USES_PRIVILEGED_PELVIS_Z_21B_D2B is False
+    assert TDJEPASoftMoEUnified21B.USES_PRIVILEGED_PELVIS_Z is False
+
+    model = TDJEPASoftMoEUnified21B(TDJEPASoftMoEConfig21B())
+    tot = model.count_total_parameters()
+    assert TARGET_TDJEPA_PARAM_MIN_21B <= tot <= TARGET_TDJEPA_PARAM_MAX_21B
+
+    # Disjoint train_p21b seed guard check (24000..27999 allowed, 9000 & 10000 blocked)
+    g = guard_phase21_eval_seeds(range(24000, 24024), mode="train_p21b")
+    assert g["vault_locked_clean"] is True
+    with pytest.raises(ValueError):
+        guard_phase21_eval_seeds([9004], mode="train_p21b")
+    with pytest.raises(PermissionError):
+        guard_phase21_eval_seeds([10005], mode="train_p21b")
+
+    b = 8
+    obs_t = torch.randn(b, 101)
+    act_t = torch.randn(b, 29)
+    obs_tp1 = obs_t + 0.05 * torch.randn(b, 101)
+    w_tgt = torch.softmax(torch.randn(b, 3), dim=-1)
+    r_feat = torch.randn(b, 8)
+    q_exp = torch.randn(b, 3, 29)
+    q_teacher = torch.sum(w_tgt.unsqueeze(-1) * q_exp, dim=1)
+
+    loss, diag = model.forward_td_jepa_losses(obs_t, act_t, obs_tp1, w_tgt, r_feat, q_exp, q_teacher)
+    assert torch.isfinite(loss)
+    assert diag["total_loss"] > 0.0
+
+
+def test_d2b_non_privileged_prone_unstall_and_thermal_damping() -> None:
+    jmap = _sample_g1_joint_map_29()
+    q_def = np.zeros(29, dtype=np.float32)
+    q_low = -2.5 * np.ones(29, dtype=np.float32)
+    q_high = 2.5 * np.ones(29, dtype=np.float32)
+
+    esc = ProneFloorStallEscape21B(ProneStallConfig21B(trigger_streak_steps=4, pulse_duration_steps=8))
+    assert esc.USES_PRIVILEGED_PELVIS_Z is False
+    # Prone face-down floor stall: tilt ~ 65 deg (proj_grav = [0.90, 0.0, -0.42]), low velocity
+    pg_prone = np.array([0.906, 0.0, -0.422], dtype=np.float32)
+    qd_stalled = np.full(29, 0.02, dtype=np.float32)
+
+    triggered_w = 0.0
+    for _ in range(7):
+        w_u, q_u, _ = esc.step(
+            proj_grav_3d=pg_prone,
+            q_policy_order=q_def,
+            qd_policy_order=qd_stalled,
+            q_default=q_def,
+            joint_name_to_idx=jmap,
+            joint_limits_low=q_low,
+            joint_limits_high=q_high,
+            s0_latched=False,
+        )
+        triggered_w = max(triggered_w, w_u)
+        assert q_u.shape == (29,)
+    assert triggered_w > 0.20
+
+    # Verify thermal upper-limb damping reduces arm-to-leg step RMS ratio during S0 lock
+    q_prev = np.zeros(29, dtype=np.float32)
+    q_raw = np.full(29, 0.12, dtype=np.float32)
+    q_damped = apply_thermal_upper_limb_damping_21b(q_raw, q_prev, jmap, w_s0=1.0, arm_ema_alpha=0.25)
+    r_raw = compute_leg_vs_arm_thermal_effort_ratio_21b(q_raw - q_prev, jmap)
+    r_dmp = compute_leg_vs_arm_thermal_effort_ratio_21b(q_damped - q_prev, jmap)
+    assert r_dmp["arm_to_leg_ratio"] < r_raw["arm_to_leg_ratio"] * 0.40
+
+    # Verify 98D S0 locomotion observation supports 0.35 m/s periodic gait phase
+    terms = ["base_ang_vel", "projected_gravity", "command", "phase", "joint_pos", "joint_vel", "actions"]
+    obs98 = build_s0_locomotion_obs_98d_21b(
+        terms,
+        np.zeros(3, dtype=np.float32),
+        np.array([0.0, 0.0, -1.0], dtype=np.float32),
+        q_def,
+        np.zeros(29, dtype=np.float32),
+        q_def,
+        np.zeros(29, dtype=np.float32),
+        cmd_vel_3d=np.array([0.35, 0.0, 0.0], dtype=np.float32),
+        gait_time_s=0.15,
+    )
+    assert obs98.shape == (98,)
+    assert abs(float(obs98[6]) - 0.35) < 1e-6
+    assert np.linalg.norm(obs98[9:11]) > 0.99
+
+
+def test_d2b_v4_untouched_holdout_7916_7931_and_tail_torque_non_inferiority() -> None:
+    assert VAL_SEEDS_P21B_HOLDOUT16 == tuple(range(7916, 7932))
+    g_hld = guard_phase21_eval_seeds(VAL_SEEDS_P21B_HOLDOUT16, mode="val_b")
+    assert g_hld["vault_locked_clean"] is True
+    assert g_hld["headline_blind_claim_permitted"] is False
+
+    act_a = [{"final_standing_6p5s": i < 15, "peak_act_torque_nm": 122.0, "mean_arm_step_rms_rad": 0.032} for i in range(16)]
+    act_b = [{"final_standing_6p5s": i < 15, "peak_act_torque_nm": 120.5, "mean_arm_step_rms_rad": 0.022} for i in range(16)]
+    hld_a = [{"final_standing_6p5s": i < 14, "peak_act_torque_nm": 124.0, "mean_arm_step_rms_rad": 0.034} for i in range(16)]
+    hld_b = [{"final_standing_6p5s": i < 15, "peak_act_torque_nm": 121.0, "mean_arm_step_rms_rad": 0.023} for i in range(16)]
+    aud = audit_d2b_holdout_and_tail_safety_21b(act_a, act_b, hld_a, hld_b)
+    assert aud["holdout_no_cliff_pass"] is True
+    assert aud["tail_torque_non_inferior_pass"] is True
+    assert aud["holdout_arm_chatter_reduction_pct"] > 25.0
+
+
+def test_d2b_v5_pre_and_post_handoff_arm_damping_and_latch_clamp() -> None:
+    jmap = _sample_g1_joint_map_29()
+    model = TDJEPASoftMoEUnified21B(TDJEPASoftMoEConfig21B())
+    model.eval()
+    obs101 = np.zeros(101, dtype=np.float32)
+    r8 = np.zeros(8, dtype=np.float32)
+    q_exp = np.stack(
+        [
+            np.full(29, 0.40, dtype=np.float32),
+            np.full(29, -0.30, dtype=np.float32),
+            np.zeros(29, dtype=np.float32),
+        ],
+        axis=0,
+    )
+    q_low = -2.5 * np.ones(29, dtype=np.float32)
+    q_high = 2.5 * np.ones(29, dtype=np.float32)
+
+    # Once S0 is fully latched (anchor = [0, 0, 1]), w_fused must strictly clamp to [0, 0, 1] with zero arm residual
+    q_cmd_latched, w_latched = model.act_soft_moe(
+        obs101,
+        r8,
+        q_exp,
+        cbf_anchor_weights_3d=np.array([0.0, 0.0, 1.0], dtype=np.float32),
+        joint_limits_low=q_low,
+        joint_limits_high=q_high,
+        device=torch.device("cpu"),
+        joint_name_to_idx=jmap,
+    )
+    assert np.allclose(w_latched, np.array([0.0, 0.0, 1.0], dtype=np.float32), atol=1e-6)
+    assert np.allclose(q_cmd_latched, np.zeros(29, dtype=np.float32), atol=1e-6)
+
+    # Pre-handoff (w_s0 = 0.0) and post-handoff (w_s0 = 1.0) damping both suppress upper-limb chatter without touching legs
+    q_prev = np.zeros(29, dtype=np.float32)
+    q_step = np.full(29, 0.10, dtype=np.float32)
+    q_pre = apply_thermal_upper_limb_damping_21b(q_step, q_prev, jmap, w_s0=0.0)
+    q_post = apply_thermal_upper_limb_damping_21b(q_step, q_prev, jmap, w_s0=1.0)
+
+    leg_indices = [i for nm, i in jmap.items() if not any(k in nm for k in ("shoulder_", "elbow_", "wrist_"))]
+    arm_indices = [i for nm, i in jmap.items() if any(k in nm for k in ("shoulder_", "elbow_", "wrist_"))]
+    assert np.allclose(q_pre[leg_indices], q_step[leg_indices])
+    assert np.allclose(q_post[leg_indices], q_step[leg_indices])
+    assert float(np.mean(np.abs(q_pre[arm_indices]))) < 0.065
+    assert float(np.mean(np.abs(q_post[arm_indices]))) < 0.012
