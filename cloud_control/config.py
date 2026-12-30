@@ -1,4 +1,4 @@
-"""Runtime configuration & immutable safety constants for Phase 20 control plane.
+"""Runtime configuration & immutable safety constants for Phase 20-23 control plane.
 
 All secrets and account identifiers are loaded strictly from runtime environment
 variables or a Secret Manager mounted JSON file (never hardcoded in source).
@@ -29,6 +29,40 @@ FROZEN_PROTECTED_PATHS: FrozenSet[str] = frozenset(
     }
 )
 FROZEN_PROTECTED_PREFIXES: Tuple[str, ...] = (".github/workflows/",)
+
+# Colab Ultra 20x nominal burn rates (CU/hr) matching configs/cloud_contract.yaml.
+GPU_TIER_CU_RATE_PER_HR: Dict[str, float] = {
+    "A100": 13.08,
+    "L4": 2.33,
+    "T4": 1.17,
+    "CPU": 0.07,
+}
+
+# Sharded multi-slot GPU concurrency pool defaults: 2x A100 + 2x L4(/T4) (+ 2x CPU).
+DEFAULT_GPU_POOL_CAPACITIES: Dict[str, int] = {
+    "a100": 2,
+    "l4": 2,
+    "cpu": 2,
+}
+
+# Templates that execute an audited repository Python script entrypoint.
+SCRIPT_ENTRYPOINT_TEMPLATES: FrozenSet[str] = frozenset(
+    {
+        "pr_script",
+        "a100_foundry",
+    }
+)
+
+
+def gpu_tier_to_pool(gpu_tier: str) -> str:
+    """Map requested Colab accelerator tier to its sharded concurrency pool."""
+    tier = (gpu_tier or "T4").strip().upper()
+    if tier == "A100":
+        return "a100"
+    if tier == "CPU":
+        return "cpu"
+    return "l4"
+
 
 # Whitelisted parameterized Colab execution templates (zero arbitrary shell).
 ALLOWED_TEMPLATES: Dict[str, Dict[str, Any]] = {
@@ -79,6 +113,19 @@ ALLOWED_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "max_cu_budget": 12.0,
         "default_max_wall_s": 3600,
         "max_wall_s": 17100,
+    },
+    "a100_foundry": {
+        "description": (
+            "Heavy A100-80GB / L4 vectorized physics contact harvesting, population-based "
+            "world-model/guardrail tournament, and VLA/V-JEPA 2-AC training template "
+            "(strictly whitelisted stacks/**/*.py or scripts/**/*.py; up to 65.0 CU / 18000s)."
+        ),
+        "default_gpu": "A100",
+        "allowed_gpus": ["A100", "L4"],
+        "default_cu_budget": 32.0,
+        "max_cu_budget": 65.0,
+        "default_max_wall_s": 9000,
+        "max_wall_s": 18000,
     },
 }
 
@@ -132,9 +179,12 @@ class GatewayConfig:
     drive_oauth: DriveOAuthConfig = field(default_factory=DriveOAuthConfig)
     allow_localhost_redirects: bool = False
     store_backend: str = "firestore"  # "firestore" | "memory"
-    max_concurrent_gpu_jobs: int = 1
+    max_concurrent_a100_slots: int = 2
+    max_concurrent_l4_slots: int = 2
+    max_concurrent_cpu_slots: int = 2
+    max_concurrent_gpu_jobs: int = 4
     default_cu_budget_limit: float = 4.0
-    hard_cu_budget_ceiling: float = 12.0
+    hard_cu_budget_ceiling: float = 65.0
     access_token_ttl_s: int = 86400  # 24h
     refresh_token_ttl_s: int = 7776000  # 90d rolling
 
@@ -145,6 +195,13 @@ class GatewayConfig:
     @property
     def github_write_enabled(self) -> bool:
         return bool(self.github_token)
+
+    def gpu_pool_capacities(self) -> Dict[str, int]:
+        return {
+            "a100": max(1, int(self.max_concurrent_a100_slots)),
+            "l4": max(1, int(self.max_concurrent_l4_slots)),
+            "cpu": max(1, int(self.max_concurrent_cpu_slots)),
+        }
 
     def normalized_base_url(self) -> str:
         return self.public_base_url.rstrip("/")
@@ -187,11 +244,17 @@ def load_gateway_config() -> GatewayConfig:
         ).strip(),
     )
 
-    allow_local = str(_get("allow_localhost_redirects", "ALLOW_LOCALHOST_REDIRECTS", "false")).lower() in {
+    allow_local = str(
+        _get("allow_localhost_redirects", "ALLOW_LOCALHOST_REDIRECTS", "false")
+    ).lower() in {
         "1",
         "true",
         "yes",
     }
+    a100_slots = max(1, int(_get("max_concurrent_a100_slots", "MAX_CONCURRENT_A100_SLOTS", 2)))
+    l4_slots = max(1, int(_get("max_concurrent_l4_slots", "MAX_CONCURRENT_L4_SLOTS", 2)))
+    cpu_slots = max(1, int(_get("max_concurrent_cpu_slots", "MAX_CONCURRENT_CPU_SLOTS", 2)))
+    hard_cu = float(_get("hard_cu_budget_ceiling", "HARD_CU_BUDGET_CEILING", 65.0))
 
     return GatewayConfig(
         public_base_url=str(_get("public_base_url", "PUBLIC_BASE_URL", "")).strip(),
@@ -223,6 +286,11 @@ def load_gateway_config() -> GatewayConfig:
         drive_oauth=drive_cfg,
         allow_localhost_redirects=allow_local,
         store_backend=str(_get("store_backend", "STORE_BACKEND", "firestore")).strip().lower(),
+        max_concurrent_a100_slots=a100_slots,
+        max_concurrent_l4_slots=l4_slots,
+        max_concurrent_cpu_slots=cpu_slots,
+        max_concurrent_gpu_jobs=a100_slots + l4_slots,
+        hard_cu_budget_ceiling=hard_cu,
     )
 
 

@@ -1,25 +1,26 @@
-"""Offline zero-trust unit tests for Phase 20 MCP Gateway & OAuth 2.1 server."""
+"""Offline zero-trust unit tests for MCP Gateway, OAuth 2.1, sharded 2xA100+2xL4 locks, and 65 CU a100_foundry."""
 
 from __future__ import annotations
 
 import base64
 import hashlib
 import json
+import time
 import urllib.parse
 from typing import Any, Dict, List, Optional
 
-import pytest
 from fastapi.testclient import TestClient
 
 from cloud_control.app import create_app
 from cloud_control.config import (
+    ALLOWED_TEMPLATES,
     FROZEN_SAFETY_FSM_PATH,
     FROZEN_SAFETY_FSM_SHA256,
     GatewayConfig,
     scan_public_hygiene,
 )
 from cloud_control.oauth2 import is_allowed_redirect_uri
-from cloud_control.store import MemoryStateStore
+from cloud_control.store import LEGACY_SINGLE_SLOT_DOC_ID, MemoryStateStore
 
 
 class _FakeGitHub:
@@ -74,17 +75,24 @@ class _FakeGitHub:
         }
 
     async def submit_wave0_patchset(
-        self, *, branch_name: str, title: str, summary: str, files: List[Dict[str, str]], base_branch: str = "main"
+        self,
+        *,
+        branch_name: str,
+        title: str,
+        summary: str,
+        files: List[Dict[str, str]],
+        base_branch: str = "main",
     ) -> Dict[str, Any]:
         for f in files:
             v = scan_public_hygiene(f["path"], f["content"])
             if v:
                 raise ValueError(v)
         self.submitted_patchsets.append({"branch": branch_name, "title": title, "files": files})
+        pr_num = 6 + len(self.submitted_patchsets)
         return {
             "branch": branch_name,
-            "pr_number": 7,
-            "pr_url": "https://github.com/example/repo/pull/7",
+            "pr_number": pr_num,
+            "pr_url": f"https://github.com/example/repo/pull/{pr_num}",
             "pr_head_sha": "b" * 40,
             "files_count": len(files),
         }
@@ -116,8 +124,8 @@ class _FakeDrive:
                     "name": "smoke_manifest.sha256.json",
                     "id": "fake-id-1",
                     "is_folder": False,
-                    "view_url": "https://drive.google.com/file/d/fake-id-1/view",
-                    "download_url": "https://drive.google.com/uc?export=download&id=fake-id-1",
+                    "view_url": "https://example.invalid/artifact/fake-id-1/view",
+                    "download_url": "https://example.invalid/artifact/fake-id-1/download",
                 }
             ],
         }
@@ -146,7 +154,13 @@ class _FakeDispatcher:
         return {"cancelled": True, "execution_name": execution_name}
 
 
-def _make_client(*, ci_green: bool = True, fsm_intact: bool = True):
+def _make_client(
+    *,
+    ci_green: bool = True,
+    fsm_intact: bool = True,
+    a100_slots: int = 2,
+    l4_slots: int = 2,
+):
     cfg = GatewayConfig(
         public_base_url="https://gateway.example.run.app",
         owner_email="owner@example.com",
@@ -157,8 +171,10 @@ def _make_client(*, ci_green: bool = True, fsm_intact: bool = True):
         owner_passkey="super-secret-owner-passkey-1234",
         github_token="fake-test-token-value",
         store_backend="memory",
+        max_concurrent_a100_slots=a100_slots,
+        max_concurrent_l4_slots=l4_slots,
     )
-    store = MemoryStateStore()
+    store = MemoryStateStore(pool_capacities=cfg.gpu_pool_capacities())
     gh = _FakeGitHub(ci_green=ci_green, fsm_intact=fsm_intact)
     drv = _FakeDrive()
     disp = _FakeDispatcher()
@@ -251,7 +267,6 @@ def test_oauth_discovery_pkce_iss_and_refresh():
     assert "registration_endpoint" not in meta
     assert meta["code_challenge_methods_supported"] == ["S256"]
 
-    # Unauthenticated MCP returns 401 with RFC 9728 WWW-Authenticate header
     unauth = client.post("/mcp/exec", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     assert unauth.status_code == 401
     assert "resource_metadata=" in unauth.headers["www-authenticate"]
@@ -260,7 +275,6 @@ def test_oauth_discovery_pkce_iss_and_refresh():
     assert tok["token_type"] == "Bearer"
     assert tok["access_token"] and tok["refresh_token"]
 
-    # Refresh token yields new access token
     ref = client.post(
         "/oauth/token",
         data={
@@ -279,7 +293,7 @@ def test_dual_path_separation_and_full_gated_lifecycle():
     tok = _obtain_token(client)
     headers = {"Authorization": f"Bearer {tok['access_token']}"}
 
-    # Exec lists 9 tools; Audit lists 6 tools (no exec/merge/dispatch)
+    # Exec lists 10 tools (including run_experiment_pipeline); Audit lists 6 tools
     exec_tools = {
         t["name"]
         for t in client.post(
@@ -296,8 +310,10 @@ def test_dual_path_separation_and_full_gated_lifecycle():
             json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
         ).json()["result"]["tools"]
     }
-    assert len(exec_tools) == 9
+    assert len(exec_tools) == 10
     assert len(audit_tools) == 6
+    assert "run_experiment_pipeline" in exec_tools
+    assert "run_experiment_pipeline" not in audit_tools
     assert "record_supervisor_verdict" not in exec_tools
     assert "record_supervisor_verdict" in audit_tools
     assert "approve_merge_and_tag" not in audit_tools
@@ -359,7 +375,7 @@ def test_dual_path_separation_and_full_gated_lifecycle():
     run_id = pr_payload["run_id"]
     head_sha = pr_payload["pr_head_sha"]
 
-    # Dispatch Colab wave acquires GPU lock; second concurrent dispatch MUST fail
+    # Default L4/T4 pool has 2 sharded slots: slot 0 and slot 1 succeed; 3rd concurrent L4/T4 fails
     d1 = client.post(
         "/mcp/exec",
         headers=headers,
@@ -374,7 +390,8 @@ def test_dual_path_separation_and_full_gated_lifecycle():
         },
     ).json()["result"]
     assert d1["isError"] is False
-    assert len(disp.dispatched) == 1
+    d1_payload = json.loads(d1["content"][0]["text"])
+    assert d1_payload["slot_id"] == "gpu_slot_l4_0"
 
     d2 = client.post(
         "/mcp/exec",
@@ -385,12 +402,30 @@ def test_dual_path_separation_and_full_gated_lifecycle():
             "method": "tools/call",
             "params": {
                 "name": "dispatch_colab_wave",
+                "arguments": {"template_id": "gpu_vulkan_egl_smoke", "gpu_tier": "L4"},
+            },
+        },
+    ).json()["result"]
+    assert d2["isError"] is False
+    d2_payload = json.loads(d2["content"][0]["text"])
+    assert d2_payload["slot_id"] == "gpu_slot_l4_1"
+    assert len(disp.dispatched) == 2
+
+    d3_busy = client.post(
+        "/mcp/exec",
+        headers=headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": 71,
+            "method": "tools/call",
+            "params": {
+                "name": "dispatch_colab_wave",
                 "arguments": {"template_id": "gpu_vulkan_egl_smoke", "gpu_tier": "T4"},
             },
         },
     ).json()["result"]
-    assert d2["isError"] is True
-    assert "GPU concurrency lock busy" in d2["content"][0]["text"]
+    assert d3_busy["isError"] is True
+    assert "GPU concurrency lock busy" in d3_busy["content"][0]["text"]
 
     # Merge MUST fail before independent @EmbodiedAudit PASS
     m_fail = client.post(
@@ -452,7 +487,7 @@ def test_dual_path_separation_and_full_gated_lifecycle():
     assert m_ok["isError"] is False
     assert gh.merged_prs == [7]
 
-    # Abort releases GPU lock and cancels execution
+    # Abort run_id releases ONLY gpu_slot_l4_0 while gpu_slot_l4_1 remains active
     ab = client.post(
         "/mcp/exec",
         headers=headers,
@@ -464,7 +499,141 @@ def test_dual_path_separation_and_full_gated_lifecycle():
         },
     ).json()["result"]
     assert ab["isError"] is False
+    ab_payload = json.loads(ab["content"][0]["text"])
+    assert ab_payload["gpu_lock"]["released_slots"] == ["gpu_slot_l4_0"]
+    assert ab_payload["gpu_lock"]["pools"]["l4"]["active"] == 1
     assert len(disp.cancelled) == 1
+
+
+def test_sharded_2xa100_plus_2xl4_concurrency_and_65cu_a100_foundry():
+    assert "a100_foundry" in ALLOWED_TEMPLATES
+    assert ALLOWED_TEMPLATES["a100_foundry"]["max_cu_budget"] == 65.0
+    assert ALLOWED_TEMPLATES["a100_foundry"]["max_wall_s"] == 18000
+
+    client, store, _, disp = _make_client(ci_green=True, fsm_intact=True, a100_slots=2, l4_slots=2)
+    tok = _obtain_token(client)
+    headers = {"Authorization": f"Bearer {tok['access_token']}"}
+
+    def _call_exec(req_id: int, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        return client.post(
+            "/mcp/exec",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": name, "arguments": arguments}},
+        ).json()["result"]
+
+    # 1. Dispatch two 65.0 CU A100 jobs concurrently via a100_foundry
+    a1 = _call_exec(
+        101,
+        "dispatch_colab_wave",
+        {
+            "template_id": "a100_foundry",
+            "gpu_tier": "A100",
+            "cu_budget_limit": 65.0,
+            "max_wall_s": 18000,
+            "script_path": "scripts/phase22_a100_sapien_foundry_tournament.py",
+        },
+    )
+    assert a1["isError"] is False
+    a1_data = json.loads(a1["content"][0]["text"])
+    assert a1_data["slot_id"] == "gpu_slot_a100_0"
+    assert a1_data["cu_budget_limit"] == 65.0
+    assert a1_data["max_wall_s"] == 18000
+
+    a2 = _call_exec(
+        102,
+        "dispatch_colab_wave",
+        {
+            "template_id": "a100_foundry",
+            "gpu_tier": "A100",
+            "cu_budget_limit": 48.0,
+            "max_wall_s": 14400,
+            "script_path": "scripts/phase22_a100_sapien_foundry_tournament.py",
+        },
+    )
+    assert a2["isError"] is False
+    a2_data = json.loads(a2["content"][0]["text"])
+    assert a2_data["slot_id"] == "gpu_slot_a100_1"
+
+    # 2. A 3rd A100 job is blocked, while 2 L4 jobs STILL succeed in parallel (4 concurrent GPU jobs!)
+    a3_blocked = _call_exec(
+        103,
+        "dispatch_colab_wave",
+        {
+            "template_id": "a100_foundry",
+            "gpu_tier": "A100",
+            "cu_budget_limit": 20.0,
+            "script_path": "scripts/phase22_a100_sapien_foundry_tournament.py",
+        },
+    )
+    assert a3_blocked["isError"] is True
+    assert "GPU concurrency lock busy for pool 'a100'" in a3_blocked["content"][0]["text"]
+
+    # Exceeding 65 CU or using T4 on a100_foundry is rejected
+    over_cu = _call_exec(
+        104,
+        "dispatch_colab_wave",
+        {
+            "template_id": "a100_foundry",
+            "gpu_tier": "A100",
+            "cu_budget_limit": 66.0,
+            "script_path": "scripts/phase22_a100_sapien_foundry_tournament.py",
+        },
+    )
+    assert over_cu["isError"] is True
+    assert "exceeds allowed range" in over_cu["content"][0]["text"]
+
+    t4_disallowed = _call_exec(
+        105,
+        "dispatch_colab_wave",
+        {
+            "template_id": "a100_foundry",
+            "gpu_tier": "T4",
+            "cu_budget_limit": 10.0,
+            "script_path": "scripts/phase22_a100_sapien_foundry_tournament.py",
+        },
+    )
+    assert t4_disallowed["isError"] is True
+
+    # Two L4 jobs dispatch cleanly while both A100 slots are busy!
+    l1 = _call_exec(106, "dispatch_colab_wave", {"template_id": "phase19a_eval", "gpu_tier": "L4"})
+    l2 = _call_exec(107, "dispatch_colab_wave", {"template_id": "phase19b_eval", "gpu_tier": "L4"})
+    assert l1["isError"] is False
+    assert l2["isError"] is False
+    assert len(disp.dispatched) == 4
+
+    lock_state = store.get_gpu_lock()
+    assert lock_state["locked"] is True
+    assert lock_state["active_gpu_slots"] == 4
+    assert lock_state["total_gpu_slots"] == 4
+    assert lock_state["pools"]["a100"]["active"] == 2
+    assert lock_state["pools"]["l4"]["active"] == 2
+
+    # 3. Releasing a2 frees ONLY gpu_slot_a100_1; legacy single-slot migration also accounted properly
+    rel = store.release_gpu_lock(a2_data["run_id"])
+    assert rel["released_slots"] == ["gpu_slot_a100_1"]
+    assert rel["active_gpu_slots"] == 3
+    assert rel["locked"] is False
+
+    # Simulate an in-flight legacy `locks/gpu_slot` on A100: consumes the remaining 1 A100 capacity
+    now = time.time()
+    store.put_doc(
+        "locks",
+        LEGACY_SINGLE_SLOT_DOC_ID,
+        {
+            "locked": True,
+            "run_id": "run-legacy-inflight",
+            "gpu_tier": "A100",
+            "cu_budget_limit": 4.0,
+            "acquired_at": now,
+            "expires_at": now + 1200,
+        },
+    )
+    ok_leg, _ = store.acquire_gpu_lock("run-blocked-by-legacy", gpu_tier="A100", cu_budget_limit=10.0, max_wall_s=600)
+    assert ok_leg is False
+    store.release_gpu_lock("run-legacy-inflight")
+    ok_after, slot_after = store.acquire_gpu_lock("run-after-legacy", gpu_tier="A100", cu_budget_limit=10.0, max_wall_s=600)
+    assert ok_after is True
+    assert slot_after["slot_id"] == "gpu_slot_a100_1"
 
 
 def test_audit_refuses_pass_when_ci_fails():

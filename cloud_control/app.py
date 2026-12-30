@@ -1,4 +1,4 @@
-"""FastAPI ASGI entrypoint for the Phase 20 zero-cost dual-path MCP gateway."""
+"""FastAPI ASGI entrypoint for the Phase 20-23 zero-cost dual-path MCP gateway."""
 
 from __future__ import annotations
 
@@ -30,7 +30,11 @@ def create_app(
     dispatcher: Optional[ColabJobDispatcher] = None,
 ) -> FastAPI:
     cfg = config or load_gateway_config()
-    st = store or create_state_store(cfg.store_backend, cfg.gcp_project)
+    st = store or create_state_store(
+        cfg.store_backend,
+        cfg.gcp_project,
+        pool_capacities=cfg.gpu_pool_capacities(),
+    )
     gh = github or GitHubClient(cfg)
     drv = drive or DriveClient(cfg.drive_oauth, cfg.drive_root_folder)
     disp = dispatcher or ColabJobDispatcher(cfg)
@@ -40,7 +44,7 @@ def create_app(
 
     app = FastAPI(
         title="Embodied Control MCP Gateway",
-        version="0.20.0",
+        version="0.23.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -56,10 +60,12 @@ def create_app(
         return {
             "status": "ok",
             "service": "embodied-mcp-gateway",
-            "version": "0.20.0",
+            "version": "0.23.0",
             "auth_mode": "google_oidc" if cfg.google_oidc_enabled else "owner_passkey",
             "drive_connected": drv.configured,
             "github_write_enabled": cfg.github_write_enabled,
+            "gpu_pool_capacities": cfg.gpu_pool_capacities(),
+            "hard_cu_budget_ceiling": cfg.hard_cu_budget_ceiling,
         }
 
     # --- RFC 9728 Protected Resource Metadata ---
