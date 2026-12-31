@@ -4,11 +4,11 @@
 在 ManiSkill3 / SAPIEN Vulkan `PegInsertionSide-v1` 6-DoF 接触密集场景中，仅凭双目 RGB（`base_rgb` + `wrist_rgb`，严格 `USES_PROPRIO=False`、`USES_PRIVILEGED_BORE_POSE=False`）与带噪 6D 腕部力/力矩传感器，完成抓持、抗下垂视觉伺服对准、双环贴壁螺旋搜孔、孔道柔顺导纳（RCC）及非阻塞尾力护栏压入。
 
 ## 2. 外部 / Harness 触发入口
-- 云端评测入口：`scripts/phase20_wave2a_peg_blind_eval.py`、`scripts/phase21a_d3b_diff_force_eval.py`、`scripts/phase23a_tracka_100pct_mc_eval.py`；
-- 核心控制器与护栏：`stacks/jepa_lewm/phase19a_live_peg_ibvs.py`、`stacks/jepa_lewm/phase21a_diff_force_critic.py`、`stacks/jepa_lewm/phase23a_tracka_100pct_controller.py`。
+- 云端评测入口：`scripts/phase20_wave2a_peg_blind_eval.py`、`scripts/phase21a_d3b_diff_force_eval.py`、`scripts/phase23a_mc100_a1_runner.py`；
+- 核心控制器与护栏：`stacks/jepa_lewm/phase19a_live_peg_ibvs.py`、`stacks/jepa_lewm/phase21a_diff_force_critic.py`、`stacks/jepa_lewm/phase23a_tracka_pr_a1.py`。
 
 ## 3. 验证驱动方式
-- Wave 0 离线单测：校验 `USES_PROPRIO == False`、`USES_PRIVILEGED_BORE_POSE == False`、重抓偏置、空滑假锁存检测与力护栏非阻塞阈值；
+- Wave 0 离线单测：校验 `USES_PROPRIO == False`、`USES_PRIVILEGED_BORE_POSE == False`、安全 XY 重抓偏置、空滑假锁存检测与重抓阶段动作覆写力限幅（`tests/test_phase23a_tracka_pr_a1.py`）；
 - Colab GPU 闭环实测：在 `val_a (7800..7899, N=100)` 逐种子重置物理随机化（`_apply_peg_physics_dr`）与力传感器噪声，采集 `sr_wilson95`、`p95/max_peak_force_n`、`fin_z_mm` 及护栏介入计数，并生成 SHA-256 校验清单。
 
 ## 4. What Usually Lies（假绿黑名单）
